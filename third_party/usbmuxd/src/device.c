@@ -26,9 +26,12 @@
 #endif
 
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <limits.h>
 #include <string.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -111,6 +114,38 @@ struct mux_connection
 	uint32_t ob_capacity;
 	short events;
 	uint64_t last_ack_time;
+
+	/* mBoot: a tap of the payload that rides this connection, and a record of
+	 * what the connection did when it stopped.
+	 *
+	 * Why: run 197 (2026-11-17) is the first attempt in which bytes flowed into
+	 * the guest's asr - 425 MB on one connection, 834 MB written to the root
+	 * volume underneath it - and then everything froze. Nothing in the log said
+	 * where or why. The packet lines give sequence numbers and windows but no
+	 * payload, so the guest's own ASR status text (12.5 KB of it came back on the
+	 * same connection!) was only ever printed as 24 bytes of hex per transfer.
+	 * Two more facts about this stack made the silence worse: it never
+	 * retransmits, and it never looks at an inbound segment's sequence number, so
+	 * a lost segment means a permanent hole that no amount of waiting closes -
+	 * which is exactly the shape of the freeze, our last 98048 bytes unacked
+	 * against a peer window of exactly 98048.
+	 *
+	 * So: every byte the device sends on a connection is appended to a file, and
+	 * the last 256 KB we sent to it is kept in a sliding ring rewritten to another
+	 * file, with an index line each time saying which sequence numbers the ring
+	 * covers. The stall reporter prints one line every 10 seconds for a connection
+	 * that has nothing sendable or has outstanding data the device has not
+	 * ACKed, which turns "ASR timed out 10 minutes later" into a line with the
+	 * sequence number and byte count in it. MBOOT_MUX_DUMP=<directory> turns it on;
+	 * without it the tap is off and nothing is allocated. */
+	FILE *mux_dump_from;      /* device -> host, appended in full */
+	FILE *mux_dump_to;        /* host -> device, the sliding window rewritten whole */
+	FILE *mux_dump_index;     /* what sequence the window starts at */
+	unsigned char *mux_ring;
+	uint32_t mux_ring_len, mux_ring_first_seq, mux_ring_next_seq, mux_ring_dropped;
+	uint32_t mux_sent_total;
+	uint32_t mux_seen_tx_seq, mux_seen_rx_ack;
+	uint64_t mux_flushed_at, mux_stalled_since, mux_stalled_logged_at;
 };
 
 struct mux_device
@@ -131,6 +166,118 @@ struct mux_device
 
 static struct collection device_list;
 mutex_t device_list_mutex;
+
+#define MBOOT_MUX_RING (256 * 1024)
+
+static void mux_dump_open(struct mux_connection *conn)
+{
+	const char *dir = getenv("MBOOT_MUX_DUMP");
+	if(!dir || !*dir)
+		return;
+	mkdir(dir, 0755); /* it is fine if it already exists */
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s/conn-%d-%u-%u-fromdevice.bin", dir, conn->dev->id, conn->sport, conn->dport);
+	conn->mux_dump_from = fopen(path, "wb");
+	snprintf(path, sizeof(path), "%s/conn-%d-%u-%u-todevice-recent.bin", dir, conn->dev->id, conn->sport, conn->dport);
+	conn->mux_dump_to = fopen(path, "wb");
+	snprintf(path, sizeof(path), "%s/conn-%d-%u-%u-todevice.idx", dir, conn->dev->id, conn->sport, conn->dport);
+	conn->mux_dump_index = fopen(path, "w");
+	if(!conn->mux_ring)
+		conn->mux_ring = malloc(MBOOT_MUX_RING);
+	if(!conn->mux_ring) {
+		usbmuxd_log(LL_WARNING, "mux tap: out of memory for the sliding window; only the device side will be kept");
+	}
+	usbmuxd_log(LL_INFO, "mux tap on connection %u->%u of device %d: %s/conn-%d-%u-%u-{fromdevice.bin,todevice-recent.bin,todevice.idx}",
+			conn->sport, conn->dport, conn->dev->id, dir, conn->dev->id, conn->sport, conn->dport);
+}
+
+/* Rewrite the sliding window and say what it covers. The sequence of the first
+ * byte in the file is what lets a reader line the bytes up against the [OUT]
+ * packet log rather than guessing from an offset. */
+static void mux_dump_flush(struct mux_connection *conn)
+{
+	if(!conn->mux_dump_to || !conn->mux_ring)
+		return;
+	fseek(conn->mux_dump_to, 0, SEEK_SET);
+	fwrite(conn->mux_ring, 1, conn->mux_ring_len, conn->mux_dump_to);
+	fflush(conn->mux_dump_to);
+	if(conn->mux_dump_index) {
+		fprintf(conn->mux_dump_index, "ring=%u first_seq=%u dropped=%u total_sent=%u tx_seq=%u\n",
+				conn->mux_ring_len, conn->mux_ring_first_seq, conn->mux_ring_dropped,
+				conn->mux_sent_total, conn->tx_seq);
+		fflush(conn->mux_dump_index);
+	}
+	conn->mux_flushed_at = mstime64();
+}
+
+static void mux_dump_capture(struct mux_connection *conn, int to_device, uint32_t seq, const unsigned char *p, uint32_t len)
+{
+	if(!conn->mux_dump_from)
+		return;
+	if(!to_device) {
+		fwrite(p, 1, len, conn->mux_dump_from);
+		fflush(conn->mux_dump_from);
+		return;
+	}
+	if(!conn->mux_ring || !len)
+		return;
+	if(conn->mux_ring_len + len > MBOOT_MUX_RING) {
+		/* Slide: keep the second half and note that the first half is gone. */
+		uint32_t keep = conn->mux_ring_len / 2;
+		uint32_t drop = conn->mux_ring_len - keep;
+		memmove(conn->mux_ring, conn->mux_ring + drop, keep);
+		conn->mux_ring_len = keep;
+		conn->mux_ring_first_seq += drop;
+		conn->mux_ring_dropped += drop;
+	}
+	/* A gap here would mean this stack itself skipped sequence numbers, which is
+	 * worth knowing: it would make the tap and the packet log disagree. */
+	if(conn->mux_ring_len && seq != conn->mux_ring_next_seq)
+		usbmuxd_log(LL_WARNING, "mux tap: connection %u->%u continues at seq %u but the window holds bytes up to %u",
+				conn->sport, conn->dport, seq, conn->mux_ring_next_seq);
+	if(!conn->mux_ring_len)
+		conn->mux_ring_first_seq = seq;
+	memcpy(conn->mux_ring + conn->mux_ring_len, p, len);
+	conn->mux_ring_len += len;
+	conn->mux_ring_next_seq = seq + len;
+	conn->mux_sent_total += len;
+	if(conn->mux_flushed_at == 0)
+		conn->mux_flushed_at = mstime64();
+}
+
+/* One line for a connection that has stopped moving, so the reason is in the log
+ * rather than reconstructed from 35000 packet lines afterwards. */
+static void mux_report_stall(struct mux_connection *conn, uint64_t now)
+{
+	uint32_t outstanding = conn->tx_seq - conn->rx_ack;
+	/* Progress since the last look ends the story: a stream in flight has
+	 * unacked bytes all the time, and reporting that would be noise. Only a
+	 * connection whose two counters have both sat still is stuck. */
+	int moved = (conn->tx_seq != conn->mux_seen_tx_seq) ||
+	            (conn->rx_ack != conn->mux_seen_rx_ack);
+	conn->mux_seen_tx_seq = conn->tx_seq;
+	conn->mux_seen_rx_ack = conn->rx_ack;
+	if(moved) {
+		conn->mux_stalled_since = 0;
+		return;
+	}
+	if(conn->sendable > 0 && outstanding == 0)
+		return;
+	if(!conn->mux_stalled_since)
+		conn->mux_stalled_since = now;
+	if(now - conn->mux_stalled_since < 5000)
+		return;
+	if(conn->mux_stalled_logged_at && now - conn->mux_stalled_logged_at < 10000)
+		return;
+	conn->mux_stalled_logged_at = now;
+	usbmuxd_log(LL_INFO, "mux stall: connection %u->%u of device %d has not moved for %us: sendable=%u "
+			"outstanding_unacked=%u peer_window=%u tx_seq=%u rx_ack=%u "
+			"(this stack never retransmits: a segment the device did not take is a hole nothing closes)",
+			conn->sport, conn->dport, conn->dev->id, (unsigned)(now - conn->mux_stalled_since) / 1000,
+			conn->sendable, outstanding,
+			conn->rx_win, conn->tx_seq, conn->rx_ack);
+}
+
 
 static struct mux_device* get_mux_device_for_id(int device_id)
 {
@@ -348,6 +495,15 @@ static void connection_teardown(struct mux_connection *conn)
 	}
 	free(conn->ib_buf);
 	free(conn->ob_buf);
+	mux_dump_flush(conn);
+	if(conn->mux_dump_from) {
+		fclose(conn->mux_dump_from);
+		fclose(conn->mux_dump_to);
+		if(conn->mux_dump_index)
+			fclose(conn->mux_dump_index);
+		conn->mux_dump_from = conn->mux_dump_to = conn->mux_dump_index = NULL;
+	}
+	free(conn->mux_ring);
 	collection_remove(&conn->dev->connections, conn);
 	free(conn);
 }
@@ -388,6 +544,8 @@ int device_start_connect(int device_id, uint16_t dport, struct mux_client *clien
 	conn->ib_buf = malloc(CONN_INBUF_SIZE);
 	conn->ib_capacity = CONN_INBUF_SIZE;
 	conn->ib_size = 0;
+
+	mux_dump_open(conn);
 
 	int res;
 
@@ -512,6 +670,7 @@ void device_client_process(int device_id, struct mux_client *client, short event
 			connection_teardown(conn);
 			return;
 		}
+		mux_dump_capture(conn, 1, conn->tx_seq, conn->ob_buf, size);
 		conn->tx_seq += size;
 	}
 
@@ -545,6 +704,7 @@ static void connection_device_input(struct mux_connection *conn, unsigned char *
 	memcpy(conn->ib_buf + conn->ib_size, payload, payload_length);
 	conn->ib_size += payload_length;
 	conn->rx_recvd += payload_length;
+	mux_dump_capture(conn, 0, conn->rx_recvd - payload_length, payload, payload_length);
 	update_connection(conn);
 }
 
@@ -973,22 +1133,33 @@ int device_get_list(int include_hidden, struct device_info **devices)
 int device_get_timeout(void)
 {
 	uint64_t oldest = (uint64_t)-1LL;
+	int watch = 0;
 	mutex_lock(&device_list_mutex);
 	FOREACH(struct mux_device *dev, &device_list) {
 		if(dev->state == MUXDEV_ACTIVE) {
 			FOREACH(struct mux_connection *conn, &dev->connections) {
 				if((conn->state == CONN_CONNECTED) && (conn->flags & CONN_ACK_PENDING) && conn->last_ack_time < oldest)
 					oldest = conn->last_ack_time;
+				/* A connection that still has bytes the device has not taken wants to be
+				 * looked at on a clock of seconds rather than 100: that is when the stall
+				 * line and the sliding window of what we last sent get written out. */
+				if((conn->state == CONN_CONNECTED) && (conn->tx_seq != conn->rx_ack))
+					watch = 1;
 			} ENDFOREACH
 		}
 	} ENDFOREACH
 	mutex_unlock(&device_list_mutex);
 	uint64_t ct = mstime64();
+	int t;
 	if((int64_t)oldest == -1LL)
-		return 100000; //meh
-	if((ct - oldest) > ACK_TIMEOUT)
-		return 0;
-	return ACK_TIMEOUT - (ct - oldest);
+		t = 100000; //meh
+	else if((ct - oldest) > ACK_TIMEOUT)
+		t = 0;
+	else
+		t = ACK_TIMEOUT - (ct - oldest);
+	if(watch && t > 5000)
+		t = 5000;
+	return t;
 }
 
 void device_check_timeouts(void)
@@ -1003,6 +1174,15 @@ void device_check_timeouts(void)
 						(ct - conn->last_ack_time) > ACK_TIMEOUT) {
 					usbmuxd_log(LL_DEBUG, "Sending ACK due to expired timeout (%" PRIu64 " -> %" PRIu64 ")", conn->last_ack_time, ct);
 					send_tcp_ack(conn);
+				}
+				/* The tap and the stall note. A connection that has stopped has to
+				 * say so on its own: nothing else in this loop runs for a connection
+				 * whose peer went quiet, and without it the first sign of a freeze is
+				 * whatever the client library's own timeout happens to be. */
+				if(conn->state == CONN_CONNECTED) {
+					mux_report_stall(conn, ct);
+					if(conn->mux_dump_to && conn->mux_ring_len && (ct - conn->mux_flushed_at) > 5000)
+						mux_dump_flush(conn);
 				}
 			} ENDFOREACH
 		}

@@ -339,6 +339,14 @@ static void run(Xfer *x) {
             return;
         }
         waited += slice;
+        /* Name a transfer the guest is sitting on. An OUT chunk it never
+         * acknowledges and an IN request it never answers look identical to a quiet
+         * moment from here, and run 197's freeze was only pinned to the link because
+         * the byte counters happened to be in the log. Once every five seconds while
+         * one is outstanding, which is bounded by definition. */
+        if (g_log && (waited / 5000) != ((waited - slice) / 5000))
+            fprintf(stderr, "libusb shim: ep=0x%02x %s transfer of %d bytes still waiting after %dms\n",
+                    ep, in ? "IN" : "OUT", t->length, waited);
         if (__atomic_load_n(&x->cancel, __ATOMIC_ACQUIRE)) {
             complete(x, LIBUSB_TRANSFER_CANCELLED, 0);
             return;
