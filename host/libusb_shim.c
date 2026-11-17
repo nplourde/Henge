@@ -74,16 +74,46 @@ static void dev_unref(struct libusb_device *d) {
 
 /* Read the descriptors of a fresh connection. */
 static struct libusb_device *enumerate(uint32_t session) {
+    /* Which request gave up, because `enumeration failed` on its own turned a
+     * run 195 stall into 2916 identical lines and no idea where the guest's
+     * descriptors stopped arriving: the device descriptor came back complete, so
+     * the failure was somewhere after it, and the line said nothing of the sort.
+     * refresh() retries as fast as the poll loop turns, so this stage is what the
+     * log will be full of; make it worth reading. */
+    const char *stage = "port reset";
+
     if (hv_usb_reset(g_usb, 2000) != 0) return NULL;
     struct libusb_device *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->refs = 1;
     d->session = session;
+    stage = "device descriptor";
     if (hv_usb_control(g_usb, 0x80, 6, 0x100, 0, &d->desc, 18, 2000) != 18) goto fail;
-    for (int i = 0; i < d->desc.bNumConfigurations && i < 8; i++) {
+    /* Ask for more than the device says it has. A configuration count is one
+     * byte, and a guest that sets it low while answering higher indices would
+     * otherwise hide interfaces from a host that goes looking; asking costs a
+     * stalled request each. */
+    for (int i = 0; i < 8; i++) {
         uint8_t head[9];
-        if (hv_usb_control(g_usb, 0x80, 6, (uint16_t)(0x200 | i), 0, head, 9, 2000) < 4) goto fail;
+        stage = "configuration header";
+        if (hv_usb_control(g_usb, 0x80, 6, (uint16_t)(0x200 | i), 0, head, 9, 2000) < 4) {
+            if (i < d->desc.bNumConfigurations) {
+                stage = "configuration short of the count promised";
+                goto fail;
+            }
+            break;                                          /* a quiet stop at the end */
+        }
         uint16_t total = (uint16_t)(head[2] | head[3] << 8);
+        /* A device that has fewer configurations than this is not going to say so.
+         * Measured off Apple's own DFU ROM: asked for configuration index 2 through 7
+         * it answers every one with the same 25-byte configuration 1, values and all.
+         * Store that and a host gets told there are eight configurations when the
+         * device said one, so a repeat ends the read here rather than going in the
+         * cache. A ramdisk does answer indices apart (in a restore run its indices 1
+         * to 3 come back as three different 41-byte sets), and those are kept. */
+        if (i > 0 && total == d->config_len[i - 1] &&
+            memcmp(head, d->configs[i - 1], 9) == 0) break;
+        stage = "configuration body";
         d->configs[i] = malloc(total);
         if (!d->configs[i] || hv_usb_control(g_usb, 0x80, 6, (uint16_t)(0x200 | i), 0, d->configs[i], total, 2000) != total)
             goto fail;
@@ -96,7 +126,9 @@ static struct libusb_device *enumerate(uint32_t session) {
                 d->desc.idProduct, d->address, d->desc.bNumConfigurations);
     return d;
 fail:
-    if (g_log) fprintf(stderr, "libusb shim: enumeration failed\n");
+    if (g_log)
+        fprintf(stderr, "libusb shim: enumeration failed at %s (session %u)\n",
+                stage, session);
     dev_unref(d);
     return NULL;
 }
@@ -697,7 +729,18 @@ static int parse_config(const uint8_t *raw, int len, struct libusb_config_descri
 }
 
 int libusb_get_config_descriptor(libusb_device *d, uint8_t index, struct libusb_config_descriptor **c) {
-    if (index >= 8 || !d->configs[index]) return LIBUSB_ERROR_NOT_FOUND;
+    /* usbmuxd asks for its configurations counting from 1 to 4 and calls what it
+     * gets configuration 5, which reads as if the count were a bConfigurationValue
+     * rather than a position in the descriptor list. A guest that presents its
+     * Apple multiplex interface as value 1 therefore answers index 0 and nothing
+     * else, and usbmuxd never looks at it. Try by value first - which is what the
+     * caller appears to mean - and fall back to the position, since for a device
+     * whose values run 1..n the two are the same thing. */
+    if (index >= 8) return LIBUSB_ERROR_NOT_FOUND;
+    if (index > 0 && d->configs[index - 1] && d->config_len[index - 1] >= 6 &&
+        d->configs[index - 1][5] == index + 1)
+        return parse_config(d->configs[index - 1], d->config_len[index - 1], c);
+    if (!d->configs[index]) return LIBUSB_ERROR_NOT_FOUND;
     return parse_config(d->configs[index], d->config_len[index], c);
 }
 

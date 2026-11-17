@@ -17,6 +17,12 @@
 #include <unistd.h>
 
 #include "idevicerestore/src/idevicerestore.h"
+#include "idevicerestore/src/log.h"
+
+/* libimobiledevice has its own debug channel, off unless asked. It is exported by
+ * the shared library but not declared in the shipped headers, so the prototype
+ * lives here. */
+extern void idevice_set_debug_level(int level);
 #include "usb_host.h"
 
 int usbmuxd_main(int argc, char **argv);
@@ -32,9 +38,24 @@ static void *mux_thread(void *arg) {
     char *argv[] = {"usbmuxd", "-f", "-p", "-P", "NONE", "-S", g_mux, "-C", g_cache, NULL};
     int argc = 9;
     if (getenv("HV_INSTALL_LOG")) {
-        static char *v[] = {"usbmuxd", "-f", "-v", "-v", "-p", "-P", "NONE", "-S", NULL, "-C", NULL, NULL};
-        v[8] = g_mux, v[10] = g_cache;
-        usbmuxd_main(11, v);
+        /* One -v per usbmuxd log level above LL_ERROR. Two shows what the device
+         * complains about; MBOOT_USBMUXD_VERBOSE=3 adds its own internals as
+         * well, which is what makes the guest's relayed log records visible in
+         * quantity (usbmuxd/src/device.c:596-623 prints them under a Device %d
+         * heading at LL_WARNING and LL_INFO). */
+        int extra = 2;
+        const char *want = getenv("MBOOT_USBMUXD_VERBOSE");
+        if (want) {
+            int n = atoi(want);
+            if (n >= 0 && n <= 6) extra = n;
+        }
+        static char *v[16];
+        int i = 0;
+        v[i++] = "usbmuxd"; v[i++] = "-f";
+        for (int k = 0; k < extra; k++) v[i++] = "-v";
+        v[i++] = "-p"; v[i++] = "-P"; v[i++] = "NONE"; v[i++] = "-S"; v[i++] = g_mux;
+        v[i++] = "-C"; v[i++] = g_cache; v[i] = NULL;
+        usbmuxd_main(i, v);
     } else {
         usbmuxd_main(argc, argv);
     }
@@ -56,6 +77,16 @@ static void *restore_thread(void *arg) {
     }
     int flags = FLAG_ERASE;
     if (getenv("HV_INSTALL_LOG")) flags |= FLAG_DEBUG;
+    /* MBOOT_IDEVICE_LOG raises both logs this attempt reads: idevicerestore's own
+     * (log_level is a global, and its default stops at LL_INFO, which is why an
+     * attempt can end with no line at all between "Waiting for device to enter
+     * restore mode" and silence) and libimobiledevice's debug_info channel, which
+     * is where the service connection and plist exchange actually happen. */
+    if (getenv("MBOOT_IDEVICE_LOG")) {
+        log_level = LL_DEBUG;
+        idevice_set_debug_level(4);
+        fprintf(stderr, "install: idevicerestore log_level=debug, libimobiledevice debug=4\n");
+    }
     idevicerestore_set_flags(c, flags);
     idevicerestore_set_ipsw(c, g_ipsw);
     idevicerestore_set_cache_path(c, g_cache);
