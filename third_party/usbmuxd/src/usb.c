@@ -481,7 +481,25 @@ static int set_valid_configuration(struct libusb_device* dev, struct usb_device 
 		return -1;
 	}
 
-	for(j = devdesc.bNumConfigurations ; j > 0  ; j--) {
+	/* MBOOT_USBMUXD_NCM_FIRST. The guest in restore mode describes configuration 1
+	 * as the Apple mux (class ff/fe/02, bulk pair 01/81) plus a CDC-NCM control and
+	 * data interface pair, including its own Ethernet address in the functional
+	 * descriptors, and configurations 2 through 4 as mux-only variants whose first
+	 * interface is a class ff/ff/ff placeholder with no endpoints. Scanning from the
+	 * highest value down takes configuration 4 - the placeholder matches only
+	 * because the test below is an || of the three class fields - so the NCM link
+	 * the guest later dials over never comes into existence. Ascending order takes
+	 * configuration 1, and leaves the two NCM interfaces unclaimed for whoever wants
+	 * them. */
+	int scan_start = devdesc.bNumConfigurations, scan_end = 0, scan_step = -1;
+	if (getenv("MBOOT_USBMUXD_NCM_FIRST")) {
+		scan_start = 1;
+		scan_end = devdesc.bNumConfigurations;
+		scan_step = 1;
+		usbmuxd_log(LL_NOTICE, "Preferring the lowest-numbered configuration for device %i-%i", bus, address);
+	}
+
+	for(j = scan_start ; j != scan_end ; j += scan_step) {
 		if((res = libusb_get_config_descriptor_by_value(dev, j, &config)) != 0) {
 			usbmuxd_log(LL_NOTICE, "Could not get configuration %i descriptor for device %i-%i: %s", j, bus, address, libusb_error_name(res));
 			continue;

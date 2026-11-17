@@ -676,7 +676,20 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 		if(payload_length && (buf[payload_length-1] == '\n'))
 			buf[payload_length-1] = 0;
 		buf[payload_length] = 0;
-		usbmuxd_log(LL_DEBUG, "RST reason: %s", buf);
+		/* The payload that rides along with a device-originated RST is the guest's
+		 * explanation of why it tore the session down, which on this guest is the
+		 * only statement about its own side of a reset we ever get. Printing it with
+		 * %s showed up empty in every run so far (install-run30 had 32 bytes of it),
+		 * so dump it as hex next to the text: printable or not, the bytes are the
+		 * evidence, and guessing whether it is text is not an experiment. */
+		{
+			char hex[payload_length*2+1];
+			hex[0] = 0;
+			for(unsigned i = 0; i < payload_length; i++)
+				snprintf(hex + i*2, 3, "%02x", (unsigned char)buf[i]);
+			usbmuxd_log(LL_INFO, "RST reason: [%u bytes] <%s> | %s",
+					payload_length, buf, hex);
+		}
 		free(buf);
 	}
 
