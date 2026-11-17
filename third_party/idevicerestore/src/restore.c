@@ -55,6 +55,15 @@
 #include "common.h"
 #include "endianness.h"
 
+/* An environment switch that counts as on only if it is set, non-empty and not
+ * someone's idea of "off": getenv() alone treats MBOOT_OPTS_MINIMAL=0 as a
+ * request to do the thing, which is how MBOOT_RP_SKIP got misread once already. */
+static int env_on(const char *name)
+{
+	const char *v = getenv(name);
+	return v && *v && strcmp(v, "0") && strcmp(v, "false");
+}
+
 #define CREATE_PARTITION_MAP          11
 #define CREATE_FILESYSTEM             12
 #define RESTORE_IMAGE                 13
@@ -5466,10 +5475,150 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 
 #ifdef HAVE_REVERSE_PROXY
 	logger(LL_INFO, "Starting Reverse Proxy\n");
+	/* MBOOT_RP_ON_RESTORED asks the session that is already open and already
+	 * answering - `restored` itself, which restored_client_new reaches on port
+	 * 0xf27e (62078) with no lockdown in between - to start the reverse proxy,
+	 * rather than opening a second session beside it. That distinction is what
+	 * this guest makes: the bridge's port probe shows extra connects being taken
+	 * into a backlog nothing reads, so anything we send on one of them is simply
+	 * gone. QueryType first, because if that answers then the channel is ours to
+	 * drive; then BeginCtrl in the shape start_proxy would have sent it. */
+	if (getenv("MBOOT_RP_ON_RESTORED") && client->restore && client->restore->client) {
+		restored_client_t rc = client->restore->client;
+		char *qtype = NULL;
+		uint64_t qver = 0;
+		if (restored_query_type(rc, &qtype, &qver) == RESTORE_E_SUCCESS) {
+			logger(LL_INFO, "Restore: the live restored session answers QueryType:"
+			       " %s version %"PRIu64"\n", qtype ? qtype : "(none)", qver);
+		} else {
+			logger(LL_ERROR, "Restore: the live restored session did not answer"
+			       " QueryType\n");
+		}
+		free(qtype);
+
+		/* BeginCtrl is the reverse proxy's own framing, and this session is a
+		 * `restored` one: its verbs ride in "Request" (QueryType, QueryValue,
+		 * Goodbye, StartRestore), which is why QueryType answered and BeginCtrl
+		 * went unread. So ask in restored's language, and ask for the service by
+		 * name; a request it does not know should at least tell us so. */
+		if (getenv("MBOOT_RP_ASK_NAMES")) {
+			static const char *names[] = {
+				"com.apple.PurpleReverseProxy.Ctrl",
+				"com.apple.PurpleReverseProxy.Conn"
+			};
+			int k;
+			for (k = 0; k < 2; k++) {
+				plist_t q = plist_new_dict();
+				plist_dict_set_item(q, "Request", plist_new_string("StartService"));
+				plist_dict_set_item(q, "Label", plist_new_string("idevicerestore"));
+				plist_dict_set_item(q, "Service", plist_new_string(names[k]));
+				if (restored_send(rc, q) == RESTORE_E_SUCCESS) {
+					plist_t rep = NULL;
+					logger(LL_INFO, "Restore: StartService %s asked of restored\n", names[k]);
+					if (restored_receive(rc, &rep) == RESTORE_E_SUCCESS && rep) {
+						char *xml = NULL; uint32_t len = 0;
+						plist_to_xml(rep, &xml, &len);
+						logger(LL_INFO, "Restore: restored answered StartService: %s\n",
+						       xml ? xml : "(empty)");
+						free(xml); plist_free(rep);
+					} else {
+						logger(LL_ERROR, "Restore: restored did not answer StartService\n");
+					}
+				}
+				plist_free(q);
+			}
+		}
+
+		plist_t d = plist_new_dict();
+		plist_dict_set_item(d, "Command", plist_new_string("BeginCtrl"));
+		plist_dict_set_item(d, "CtrlProtoVersion", plist_new_uint(2));
+		if (restored_send(rc, d) == RESTORE_E_SUCCESS) {
+			plist_t rep = NULL;
+			logger(LL_INFO, "Restore: BeginCtrl sent on the restored session\n");
+			if (restored_receive(rc, &rep) == RESTORE_E_SUCCESS && rep) {
+				char *xml = NULL;
+				uint32_t len = 0;
+				plist_to_xml(rep, &xml, &len);
+				logger(LL_INFO, "Restore: the restored session answered BeginCtrl:"
+				       " %s\n", xml ? xml : "(empty)");
+				free(xml);
+				plist_free(rep);
+			} else {
+				logger(LL_ERROR, "Restore: no answer to BeginCtrl on the restored"
+				       " session\n");
+			}
+		} else {
+			logger(LL_ERROR, "Restore: could not send BeginCtrl on the restored"
+			       " session\n");
+		}
+		plist_free(d);
+	}
 	reverse_proxy_client_t rproxy = NULL;
 	int rp_attempt;
+	/* MBOOT_RP_ROUNDS gives the whole attempt pair another try or two, with a
+	 * pause in between. Under TCG the ramdisk's own stack is slow, and one shot
+	 * at the reverse proxy is not enough to tell "this restored has no listener
+	 * at 1082" from "it was not listening yet"; the rounds are what separate
+	 * those two. With the variable unset the code behaves as upstream: a single
+	 * pass plus the reconnect wait. */
+	int rp_rounds = 1, rp_round_delay_ms = 0;
+	/* MBOOT_RP_SKIP leaves the reverse proxy alone: the listener the guest puts up at
+	 * 1082 takes one connection and then goes away (install-run25), so a handshake
+	 * experiment has to be the one that gets it. With this set, idevicerestore does not
+	 * try at all and the variant thread in bridge/install-host.c is the only requester;
+	 * the restore itself then fails for the usual reasons further on. */
+	const char *rp_skip = getenv("MBOOT_RP_SKIP");
+	/* Present is not the same as asked for: a run that wanted the reverse proxy
+	 * to run (MBOOT_RP_SKIP=0) printed "attempt skipped by MBOOT_RP_SKIP"
+	 * because this only looked at whether the variable existed. */
+	if (rp_skip && *rp_skip && strcmp(rp_skip, "0") && strcmp(rp_skip, "false")) {
+		logger(LL_INFO, "Reverse Proxy: attempt skipped by MBOOT_RP_SKIP\n");
+		rp_rounds = 0;
+		/* Holding here is what makes the skip usable: without it the attempt walks
+		 * straight into the steps that need a reverse proxy, fails them in about a
+		 * second, and the process exits while the variant thread in
+		 * bridge/install-host.c is still waiting for a reply (install-run28 printed
+		 * the write and never printed the answer). MBOOT_RP_HOLD_S, 25 s by default. */
+		const char *hold_env = getenv("MBOOT_RP_HOLD_S");
+		/* An explicit 0 means "do not hold at all", and it now means that: the
+		 * session to restored is not patient (a silent session on 62078 is cut off
+		 * by the guest in under 3 s, and 25 s after entering restore mode the
+		 * device itself has gone off the bus), so a long hold here is a held
+		 * session that has already died by the time StartRestore is sent. */
+		int hold_s = hold_env ? (atoi(hold_env) > 0 ? atoi(hold_env) : 0) : 25;
+		logger(LL_INFO, "Reverse Proxy: holding %d s for the handshake experiment\n", hold_s);
+		usleep((useconds_t)hold_s * 1000000);
+	}
+	const char *rp_env = getenv("MBOOT_RP_ROUNDS");
+	if (rp_env && atoi(rp_env) > 1) {
+		rp_rounds = atoi(rp_env);
+		if (rp_rounds > 20) rp_rounds = 20;
+		rp_env = getenv("MBOOT_RP_ROUND_DELAY_MS");
+		rp_round_delay_ms = rp_env ? atoi(rp_env) : 1000;
+	}
+	for (int rp_round = 0; rp_round < rp_rounds && !rproxy; rp_round++) {
+	if (rp_round) {
+		logger(LL_INFO, "Reverse Proxy: round %d of %d after %d ms\n",
+		       rp_round + 1, rp_rounds, rp_round_delay_ms);
+		usleep((useconds_t)rp_round_delay_ms * 1000);
+	}
 	for (rp_attempt = 0; rp_attempt < 2; rp_attempt++) {
-		if (reverse_proxy_client_create_with_port(device, &rproxy, REVERSE_PROXY_DEFAULT_PORT) != REVERSE_PROXY_E_SUCCESS) {
+		/* MBOOT_RP_LOCKDOWN_CREATE asks for the reverse proxy through lockdown,
+		 * which is what `reverse_proxy_client_create` does: StartService for
+		 * com.apple.PurpleReverseProxy.Ctrl, and whatever port that hands back is
+		 * the control channel. The upstream path hardcodes 1082 instead, which
+		 * measures the same either way on a phone but not here: this ramdisk's
+		 * restored accepts a session on 1082 without ever reading from it (the
+		 * port probe in bridge/install-host.c shows the connect succeeding while
+		 * nothing answers BeginCtrl), whereas its lockdown is demonstrably alive -
+		 * the same restore session that answers HardwareInfo went through a
+		 * StartService. So which port is the control channel is a question the
+		 * guest can answer, and this is the version that asks it. */
+		int rp_via_lockdown = getenv("MBOOT_RP_LOCKDOWN_CREATE") != NULL;
+		if (rp_via_lockdown
+				? reverse_proxy_client_create_with_service(device, &rproxy,
+						"com.apple.PurpleReverseProxy.Ctrl") != REVERSE_PROXY_E_SUCCESS
+				: reverse_proxy_client_create_with_port(device, &rproxy, REVERSE_PROXY_DEFAULT_PORT) != REVERSE_PROXY_E_SUCCESS) {
 			logger(LL_ERROR, "Could not create Reverse Proxy\n");
 		} else {
 			if (client->flags & FLAG_DEBUG) {
@@ -5480,7 +5629,10 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 				logger(LL_ERROR, "Device didn't accept new reverse proxy protocol, trying to use old one\n");
 				reverse_proxy_client_free(rproxy);
 				rproxy = NULL;
-				if (reverse_proxy_client_create_with_port(device, &rproxy, REVERSE_PROXY_DEFAULT_PORT) != REVERSE_PROXY_E_SUCCESS) {
+				if ((rp_via_lockdown
+						? reverse_proxy_client_create_with_service(device, &rproxy,
+								"com.apple.PurpleReverseProxy.Ctrl")
+						: reverse_proxy_client_create_with_port(device, &rproxy, REVERSE_PROXY_DEFAULT_PORT)) != REVERSE_PROXY_E_SUCCESS) {
 					logger(LL_ERROR, "Could not create Reverse Proxy\n");
 				} else {
 					if (client->flags & FLAG_DEBUG) {
@@ -5496,12 +5648,14 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 		if (rproxy) {
 			break;
 		}
-		if (rp_attempt == 0 && restore_wait_for_reconnect(client) == 0) {
+		if (rp_attempt == 0 && rp_rounds == 1 &&
+				restore_wait_for_reconnect(client) == 0) {
 			device = client->restore->device;
 			restore = client->restore->client;
 			continue;
 		}
 		break;
+	}
 	}
 #else
 	fdr_client_t fdr_control_channel = NULL;
@@ -5685,9 +5839,61 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	plist_dict_set_item(opts, "SystemPartitionPadding", spp);
 
 	// start the restore process
+	/* MBOOT_OPTS_MEASURE says how large this request is on the wire. It is the
+	 * first large message of the session: everything the guest has answered here
+	 * - QueryType, SetState, CopyDeviceProperties - is a few hundred bytes, and
+	 * the one message that fails to arrive is this one, so size is a variable
+	 * worth having a number for (docs/RESTORE-ATTEMPT.md). */
+	if (env_on("MBOOT_OPTS_MEASURE")) {
+		char *xm = NULL;
+		uint32_t xl = 0;
+		plist_t probe = plist_new_dict();
+		plist_dict_set_item(probe, "Request", plist_new_string("StartRestore"));
+		plist_dict_set_item(probe, "RestoreOptions", plist_copy(opts));
+		plist_dict_set_item(probe, "RestoreProtocolVersion",
+				plist_new_uint(client->restore->protocol_version));
+		plist_to_xml(probe, &xm, &xl);
+		if (xm) {
+			logger(LL_INFO, "Restore: the StartRestore request will be %u byte(s) of XML\n", xl);
+			free(xm);
+		}
+		plist_free(probe);
+	}
+	/* MBOOT_OPTS_MINIMAL cuts RestoreOptions to nothing but its name. The point
+	 * is to separate the size of the message from its content: restored_start_restore
+	 * only sends and returns what the send returned, so the failure below is a
+	 * write failure on our side of the wire, not the guest's answer - and if a
+	 * send of a tiny RestoreOptions gets through while the full one does not,
+	 * the fault is segmentation of a large transfer on the mux path. */
+	if (env_on("MBOOT_OPTS_MINIMAL")) {
+		plist_free(opts);
+		opts = plist_new_dict();
+		plist_dict_set_item(opts, "AutoBootDelay", plist_new_uint(0));
+		logger(LL_INFO, "Restore: RestoreOptions cut to a minimal dict by MBOOT_OPTS_MINIMAL\n");
+	}
 	restore_error = restored_start_restore(restore, opts, client->restore->protocol_version);
 	if (restore_error != RESTORE_E_SUCCESS) {
-		logger(LL_ERROR, "Unable to start the restore process\n");
+		logger(LL_ERROR, "Unable to start the restore process (%d)\n", restore_error);
+		/* MBOOT_OPTS_PROBE_REPLY looks for a message already waiting on the
+		 * session. A failure of the send is ambiguous: it can mean the write
+		 * never reached the guest, or that the guest answered with an Error and
+		 * the library reported that as a failed request. Only the second leaves
+		 * something to read. */
+		if (env_on("MBOOT_OPTS_PROBE_REPLY")) {
+			plist_t probe_reply = NULL;
+			restored_error_t pr = restored_receive(restore, &probe_reply);
+			logger(LL_INFO, "Restore: after that failure restored_receive returned %d\n", pr);
+			if (probe_reply) {
+				char *px = NULL;
+				uint32_t pl = 0;
+				plist_to_xml(probe_reply, &px, &pl);
+				if (px) {
+					logger(LL_INFO, "Restore: what the guest had to say: %s\n", px);
+					free(px);
+				}
+				plist_free(probe_reply);
+			}
+		}
 		plist_free(opts);
 		restore_client_free(client);
 		return -1;

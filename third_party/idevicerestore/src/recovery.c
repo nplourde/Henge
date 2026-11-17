@@ -239,7 +239,18 @@ int recovery_enter_restore(struct idevicerestore_client_t* client, plist_t build
 	}
 
 	logger(LL_DEBUG, "Waiting for device to disconnect...\n");
-	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 30000);
+	/* MBOOT_RECOVERY_PATIENCE_MS. The 30 s here is a fixed wall-clock wait for the
+	 * ramdisk's USB driver to bring the guest back onto the bus. This guest does that
+	 * 31-39 s after the kernelcache is loaded, under TCG on x86-64, so the deadline
+	 * lands inside the guest's own startup time and the run ends "Failed to place
+	 * device in restore mode" although the guest was on its way - it took the bus
+	 * 1.3 s after giving up in one such run. The default stays upstream's. */
+	int patience_ms = 30000;
+	if (getenv("MBOOT_RECOVERY_PATIENCE_MS")) {
+		patience_ms = atoi(getenv("MBOOT_RECOVERY_PATIENCE_MS"));
+		logger(LL_INFO, "Waiting up to %d ms for the device to reappear\n", patience_ms);
+	}
+	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, patience_ms);
 	if (client->mode == MODE_RECOVERY || (client->flags & FLAG_QUIT)) {
 		mutex_unlock(&client->device_event_mutex);
 		logger(LL_ERROR, "Failed to place device in restore mode\n");
@@ -281,6 +292,113 @@ int recovery_send_ticket(struct idevicerestore_client_t* client)
 	return 0;
 }
 
+/* mBoot: give the tree the guest is about to be handed an NVRAM store.
+ *
+ * A real Apple-silicon Mac's device tree carries the NVRAM store itself as a
+ * property of /chosen, because iBoot is what owns the store. The tree this
+ * restore uploads does not: the copy that landed in the guest's RAM at
+ * 0x8ec00000 in run 115 has nvram-bank-size 0x80000, nvram-bank-count 2 and
+ * nvram-current-bank 1 on the node whose AAPL,phandle is 4 - chosen, holding
+ * boot-nonce, random-seed, boot-manifest-hash, secure-boot and
+ * firmware-version - and no store property at any offset. The kernel says so in
+ * words readable in its own code: the length of that property is loaded at
+ * 0xfffffe00083bf04c, `cbz w22` at 0xfffffe00083bf050 branches to the block
+ * that logs "NVRAM size is 0 bytes, possibly due to bad config with iBoot + xnu
+ * mismatch", no store means no handler, no handler means no IONVRAM service,
+ * and every attempt that has ever reached the restore stage ends in ramrod
+ * waiting on a service that never appears.
+ *
+ * Editing the tree inside the guest's RAM was tried through five runs and each
+ * time it either landed in a copy nothing reads (there are two, and the one
+ * with a store is iBoot's own) or corrupted the copy iBoot is live on, after
+ * which the ramdisk never comes back onto the USB bus at all. Editing the
+ * payload here means iBoot installs a tree that already carries a store, the
+ * boot arguments' deviceTreeLength is right because the payload always was, and
+ * the emulator stops touching guest memory during the guest's boot.
+ *
+ * The property is not inserted. Insertion moves the rest of the tree and
+ * changes a length the guest has already been told about; instead a property
+ * the tree already carries, with a value at least as large as a V3 header, is
+ * renamed in place and its value rewritten, which moves nothing. Which property
+ * is a knob because every candidate means something: in run 115's copy
+ * cl4-entropy is 128 zero bytes, osenvironment says "upgrade" and means
+ * something to the installer, boot-manifest-hash and firmware-version mean
+ * something to the restore.
+ *
+ * The header comes from the parser at 0xfffffe00083c2830: it loads a plain
+ * little-endian u32 at +0x00 and compares it with 0x4e565633 (so the bytes in
+ * memory are 33 56 56 4e, "NVV3"), requires the byte at +0x0e to be 1, requires
+ * the word at +0x04 to equal the length of the property it was handed, then
+ * copies +0x08, +0x10 and (+0x14 - 0x18) into the handler at +0x2c, +0x44 and
+ * +0x40. Deriving every size from the property's own length is what makes that
+ * check and the caller's at 0xfffffe00083bf414 - the handler's +0x08 against
+ * the same length - agree without guessing at what the fields mean.
+ */
+static void dt_put_u32(unsigned char *p, uint32_t v)
+{
+	p[0] = (unsigned char)(v);
+	p[1] = (unsigned char)(v >> 8);
+	p[2] = (unsigned char)(v >> 16);
+	p[3] = (unsigned char)(v >> 24);
+}
+
+static uint32_t dt_get_u32(const unsigned char *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+		((uint32_t)p[3] << 24);
+}
+
+static void dt_graft_nvram_store(void *data, size_t size, const char *component)
+{
+	const char *give = getenv("MBOOT_DT_NVRAM");
+	static const char raw[32] = "nvram-raw";
+	unsigned char needle[32] = { 0 };
+	unsigned char *base = (unsigned char *)data, *hit = NULL;
+	size_t i;
+
+	if (!give || !*give || strlen(give) >= sizeof needle) {
+		return;
+	}
+	memcpy(needle, give, strlen(give));
+	/* The tree begins somewhere inside the IM4P and the alignment of the
+	 * records inside it is relative to that beginning, so step four bytes
+	 * from the start of the payload and let the length field say whether
+	 * this is the record. */
+	for (i = 0; i + 36 <= size; i += 4) {
+		uint32_t len = dt_get_u32(base + i + 32);
+
+		if (memcmp(base + i, needle, sizeof needle) != 0) {
+			continue;
+		}
+		if ((len & 0x80000000u)) {
+			len &= 0x7fffffffu;    /* a syscfg reference, still a length */
+		}
+		if (len < 0x20 || i + 36 + (size_t)len > size) {
+			continue;
+		}
+		hit = base + i;
+		break;
+	}
+	if (!hit) {
+		logger(LL_INFO, "mBoot: no %s property record in the %zu byte %s payload, so no store was grafted onto it\n", give, size, component);
+		return;
+	}
+	{
+		uint32_t len = dt_get_u32(hit + 32) & 0x7fffffffu;
+		unsigned char *store = hit + 36;
+
+		memset(store, 0, len);
+		dt_put_u32(store + 0x00, 0x4e565633u);
+		dt_put_u32(store + 0x04, len);
+		dt_put_u32(store + 0x08, len);
+		dt_put_u32(store + 0x0c, 0x00010000u);   /* the 1 the parser wants at +0x0e */
+		dt_put_u32(store + 0x14, len);
+		memset(hit, 0, sizeof needle);
+		memcpy(hit, raw, sizeof needle);
+		logger(LL_INFO, "mBoot: %s's %s record at +0x%zx became a %u byte nvram-raw store: V3 magic, and the size at +0x04 set to the property's own length because the parser at 0xfffffe00083c2830 compares those two\n", component, give, hit - base, len);
+	}
+}
+
 int recovery_send_component(struct idevicerestore_client_t* client, plist_t build_identity, const char* component)
 {
 	size_t size = 0;
@@ -315,6 +433,10 @@ int recovery_send_component(struct idevicerestore_client_t* client, plist_t buil
 	if (ret < 0) {
 		logger(LL_ERROR, "Unable to get personalized component: %s\n", component);
 		return -1;
+	}
+
+	if (strstr(component, "DeviceTree")) {
+		dt_graft_nvram_store(data, size, component);
 	}
 
 	logger(LL_INFO, "Sending %s (%zu bytes)...\n", component, size);
