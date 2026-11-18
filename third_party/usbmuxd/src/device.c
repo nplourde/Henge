@@ -27,6 +27,8 @@
 
 #include <sys/time.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
@@ -224,6 +226,9 @@ struct mux_device
 	int version;
 	uint16_t rx_seq;
 	uint16_t tx_seq;
+	/* The packet tap's view of the peer's numbering (mux_pkt_capture). */
+	uint16_t peer_tx_seen;
+	int peer_tx_seen_valid;
 };
 
 static struct collection device_list;
@@ -305,6 +310,117 @@ static void mux_dump_capture(struct mux_connection *conn, int to_device, uint32_
 	conn->mux_sent_total += len;
 	if(conn->mux_flushed_at == 0)
 		conn->mux_flushed_at = mstime64();
+}
+
+/* ---- whole-packet tap, both directions (MBOOT_MUX_DUMP/mux-packets.log) ----
+ *
+ * There are two sequence spaces in this transport. struct mux_header carries a
+ * 16-bit packet counter per side, and behind it (mux version 2) sits a TCP-like
+ * block carrying 32-bit byte counters. Everything built to date speaks only the
+ * second: a repair is a *new packet with a new packet number* carrying the
+ * bytes the peer is missing (docs/RESTORE-ATTEMPT.md §runs 196-203).
+ *
+ * Runs 204-207 all end the same way and no byte-level repair touched them: the
+ * guest stops acknowledging a hole exactly the size of its announced window,
+ * 90-156 retransmissions draw no answer, and all four of its CPUs park inside
+ * one kernel wait. What is left is the other space - a device-side mux that
+ * insists its peer's packets arrive in order drops, silently and forever,
+ * everything behind a packet it never got, and a byte-level repair cannot fill
+ * that hole because it never re-sends the missing packet *as that packet*.
+ *
+ * The payload tap cannot answer this: mux_dump_capture() is handed the bytes
+ * after the header has been parsed, and an acknowledgement packet has no
+ * payload, so the guest's acknowledgements are not recorded anywhere at all.
+ * This tap records the header of every packet in both directions, plus the TCP
+ * block when there is one, and it computes the interesting number as it goes:
+ * peer_tx_jump, how far the peer's packet counter leapt past the last one we
+ * saw (zero means it numbers its packets contiguously, which is what a
+ * strictly-in-order receiver would demand of us too).
+ *
+ * One write() per line: the bridge transcript shows what happens otherwise
+ * (bridge/link.c carries the note), and a torn line here would destroy exactly
+ * the counters this is for. */
+static int mux_pkt_fd = -1;
+static int mux_pkt_kind = 0;	/* set by the sender: 1 repair, 2 probe, 3 bare ack */
+
+static void mux_pkt_open(void)
+{
+	const char *dir = getenv("MBOOT_MUX_DUMP");
+	char path[PATH_MAX];
+
+	if(!dir || !*dir)
+		return;
+	mkdir(dir, 0755);	/* it is fine if it already exists; device_add runs before
+				   the per-connection tap, which used to be the only mkdir here */
+	snprintf(path, sizeof(path), "%s/mux-packets.log", dir);
+	mux_pkt_fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0644);	/* one writer, one run */
+	if(mux_pkt_fd < 0)
+		usbmuxd_log(LL_ERROR, "mux packet tap: cannot open %s: %s", path, strerror(errno));
+	else
+		usbmuxd_log(LL_INFO, "mux packet tap: every mux packet, both directions, to %s", path);
+}
+
+static void mux_pkt_capture(struct mux_device *dev, int to_device, uint32_t proto,
+				const struct mux_header *mhdr, const struct tcphdr *th,
+				uint32_t total, uint32_t payload)
+{
+	char line[512];
+	struct timeval tv;
+	struct tm tm;
+	int n, jump = 0;
+	int v2 = (dev->version >= 2);
+	uint16_t mux_tx = 0, mux_rx = 0;
+
+	if(mux_pkt_fd < 0)
+		return;
+	if(v2) {
+		mux_tx = ntohs(mhdr->tx_seq);
+		mux_rx = ntohs(mhdr->rx_seq);
+		if(!to_device) {
+			if(dev->peer_tx_seen_valid && mux_tx != (uint16_t)(dev->peer_tx_seen + 1))
+				jump = (int)(uint16_t)(mux_tx - dev->peer_tx_seen);
+			dev->peer_tx_seen_valid = 1;
+			dev->peer_tx_seen = mux_tx;
+		}
+	}
+	gettimeofday(&tv, NULL);
+	localtime_r(&tv.tv_sec, &tm);
+	if(th) {
+		n = snprintf(line, sizeof(line),
+			"%02d:%02d:%02d.%03d mux %s dev=%d proto=%u muxver=%d total=%u payload=%u "
+			"mux_tx=%u mux_rx=%u sport=%u dport=%u flags=0x%02x seq=%u ack=%u win=%u "
+			"kind=%d peer_tx_jump=%d\n",
+			tm.tm_hour, tm.tm_min, tm.tm_sec, (int)tv.tv_usec/1000,
+			to_device ? "to  " : "from", dev->id, proto, dev->version, total, payload,
+			mux_tx, mux_rx, ntohs(th->th_sport), ntohs(th->th_dport), th->th_flags,
+			ntohl(th->th_seq), ntohl(th->th_ack), (uint32_t)ntohs(th->th_win) << 8,
+			mux_pkt_kind, jump);
+	} else {
+		n = snprintf(line, sizeof(line),
+			"%02d:%02d:%02d.%03d mux %s dev=%d proto=%u muxver=%d total=%u payload=%u "
+			"mux_tx=%u mux_rx=%u kind=%d peer_tx_jump=%d\n",
+			tm.tm_hour, tm.tm_min, tm.tm_sec, (int)tv.tv_usec/1000,
+			to_device ? "to  " : "from", dev->id, proto, dev->version, total, payload,
+			mux_tx, mux_rx, mux_pkt_kind, jump);
+	}
+	mux_pkt_kind = 0;
+	if(n <= 0)
+		return;
+	if(n > (int)sizeof(line))
+		n = sizeof(line);
+	{
+		int off = 0;
+		while(off < n) {
+			ssize_t w = write(mux_pkt_fd, line + off, n - off);
+			if(w > 0) {
+				off += (int)w;
+			} else if(w < 0 && errno == EINTR) {
+				continue;
+			} else {
+				break;
+			}
+		}
+	}
 }
 
 /* Forward: the three senders, so a stall can be answered from earlier in the
@@ -547,6 +663,7 @@ static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
 
 	unsigned char *p;
 	int res;
+	mux_pkt_kind = 2;	/* the packet tap marks this one as a persist probe */
 	if(conn->mux_probe_pending) {
 		p = &conn->mux_probe_byte;
 		res = send_tcp_at(conn, TH_ACK, conn->mux_probe_seq, p, 1);
@@ -661,6 +778,7 @@ static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 		uint32_t take = len;
 		if(take > owed - resent) take = owed - resent;
 		if(take > conn->max_payload) take = conn->max_payload;
+		mux_pkt_kind = 1;	/* retransmitted bytes: the tap marks every one of them */
 		res = send_tcp_at(conn, TH_ACK, conn->rx_ack + resent, p, take);
 		if(res >= 0)
 			resent += take;
@@ -779,6 +897,12 @@ static int send_packet(struct mux_device *dev, enum mux_protocol proto, void *he
 	memcpy(buffer + mux_header_size, header, hdrlen);
 	if(data && length)
 		memcpy(buffer + mux_header_size + hdrlen, data, length);
+
+	/* Record the packet as it goes out, header and all: the packet counters in
+	 * it are the subject of the whole question (see mux_pkt_capture). */
+	mux_pkt_capture(dev, 1, proto, mhdr,
+			(proto == MUX_PROTO_TCP) ? (struct tcphdr *)(buffer + mux_header_size) : NULL,
+			total, length);
 
 	if((res = usb_send(dev->usbdev, buffer, total)) < 0) {
 		usbmuxd_log(LL_ERROR, "usb_send failed while sending packet (len %d) to device %d: %d", total, dev->id, res);
@@ -1013,6 +1137,7 @@ static void update_connection(struct mux_connection *conn)
 
 static int send_tcp_ack(struct mux_connection *conn)
 {
+	mux_pkt_kind = 3;	/* a bare acknowledgement: no payload, so nothing else records it */
 	if(send_tcp(conn, TH_ACK, NULL, 0) < 0) {
 		usbmuxd_log(LL_ERROR, "Error sending TCP ACK (%d->%d)", conn->sport, conn->dport);
 		connection_teardown(conn);
@@ -1412,6 +1537,14 @@ void device_data_input(struct usb_device *usbdev, unsigned char *buffer, uint32_
 		dev->rx_seq = ntohs(mhdr->rx_seq);
 	}
 
+	mux_pkt_capture(dev, 0, ntohl(mhdr->protocol), mhdr,
+			(ntohl(mhdr->protocol) == MUX_PROTO_TCP &&
+			 length >= (uint32_t)(mux_header_size + (int)sizeof(struct tcphdr))) ?
+			(struct tcphdr *)((char*)mhdr + mux_header_size) : NULL,
+			length,
+			(ntohl(mhdr->protocol) == MUX_PROTO_TCP) ?
+			(uint32_t)(length - mux_header_size - (int)sizeof(struct tcphdr)) : 0);
+
 	switch(ntohl(mhdr->protocol)) {
 		case MUX_PROTO_VERSION:
 			if(length < (mux_header_size + sizeof(struct version_header))) {
@@ -1452,6 +1585,9 @@ int device_add(struct usb_device *usbdev)
 	dev->id = id;
 	dev->usbdev = usbdev;
 	dev->state = MUXDEV_INIT;
+	dev->peer_tx_seen = 0;
+	dev->peer_tx_seen_valid = 0;
+	mux_pkt_open();
 	dev->visible = 0;
 	dev->next_sport = 1;
 	dev->pktbuf = malloc(DEV_MRU);
