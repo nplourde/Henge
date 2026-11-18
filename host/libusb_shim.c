@@ -238,6 +238,16 @@ static void complete(Xfer *x, enum libusb_transfer_status st, int actual) {
 }
 
 /* Run one transfer synchronously, in slices so a cancel is noticed. */
+static int liveness_probe_enabled(void)
+{
+    static int cached = -1;
+    if(cached < 0) {
+        const char *s = getenv("MBOOT_USB_LIVENESS_PROBE");
+        cached = (s && !strcmp(s, "0")) ? 0 : 1;
+    }
+    return cached;
+}
+
 static void run(Xfer *x) {
     struct libusb_transfer *t = x->t;
     struct libusb_device *d = t->dev_handle->dev;
@@ -347,6 +357,23 @@ static void run(Xfer *x) {
         if (g_log && (waited / 5000) != ((waited - slice) / 5000))
             fprintf(stderr, "libusb shim: ep=0x%02x %s transfer of %d bytes still waiting after %dms\n",
                     ep, in ? "IN" : "OUT", t->length, waited);
+        /* Every half minute on top of that: ask the guest for its device descriptor.
+         * Runs 215, 216 and 217 all froze the same way - the payload connection shut
+         * with its window exactly full, the guest accepting everything we wrote to its
+         * OUT endpoint and answering nothing, and the guest's own block traffic
+         * stopping in the same millisecond - and the two states that look like that,
+         * a ramdisk parked on a socket read and a ramdisk that has stopped running
+         * outright, cannot be told apart by anything the connection says. A setup
+         * packet on endpoint 0 can: the descriptor only comes back if the guest's own
+         * USB device stack is still servicing its controller. It costs one control
+         * transfer per half minute and MBOOT_USB_LIVENESS_PROBE=0 switches it off. */
+        if (g_log && liveness_probe_enabled() && (waited / 30000) != ((waited - slice) / 30000)) {
+            unsigned char dd[18];
+            int n = hv_usb_control(g_usb, 0x80, 6, 0x100, 0, dd, sizeof dd, 1000);
+            fprintf(stderr, "libusb shim: liveness probe while ep=0x%02x has waited %dms: "
+                            "GET_DESCRIPTOR(device) gave %d bytes (%02x %02x %02x %02x)\n",
+                    ep, waited, n, dd[0], dd[1], dd[2], dd[3]);
+        }
         if (__atomic_load_n(&x->cancel, __ATOMIC_ACQUIRE)) {
             complete(x, LIBUSB_TRANSFER_CANCELLED, 0);
             return;
