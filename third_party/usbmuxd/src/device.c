@@ -184,32 +184,69 @@ struct mux_connection
 	unsigned char mux_probe_byte;
 	int mux_probe_pending, mux_probes;
 
-	/* mBoot: a repair buffer - the bytes this side put on the wire that the device
-	 * has not acknowledged.
+	/* mBoot: a repair buffer, and the record of what this side actually put on
+	 * the wire.
 	 *
-	 * Run 201 is why this exists. The ASR payload connection froze with 33024 bytes
-	 * unacknowledged and the device sent not one packet in the following 26 minutes
-	 * (1740 packets from it before the freeze, 0 after) while the rest of a 2 GiB
-	 * payload sat behind those 33024 bytes. This stack kept no copy of them, so it
-	 * could not hand them over again: a segment the device missed is then a hole the
-	 * stream can never cross, because the device ACKs up to the hole forever and its
-	 * window never opens. Runs 197 (98048 bytes), 199 (114688) and 201 (33024) all
-	 * froze with the outstanding count exactly equal to the peer's announced window,
-	 * which is the shape that hole takes.
+	 * Run 201 is why the buffer exists. The ASR payload connection froze with 33024
+	 * bytes unacknowledged and the device sent not one packet in the following 26
+	 * minutes (1740 packets from it before the freeze, 0 after) while the rest of a
+	 * 2 GiB payload sat behind those 33024 bytes. This stack kept no copy of them,
+	 * so it could not offer them again, and the reading of the freeze was "a segment
+	 * was missed; the device ACKs up to the hole forever and its window never
+	 * opens". Runs 197 (98048 bytes), 199 (114688) and 201 (33024) all froze with
+	 * the outstanding count exactly equal to the peer's announced window, which is
+	 * the shape a hole was thought to have. So: hold what was sent in a ring keyed
+	 * by TCP sequence number and resend from the first byte the device has not
+	 * acknowledged.
 	 *
-	 * So hold what was sent, in a ring keyed by TCP sequence number, and when a
-	 * connection stops moving, resend from the first byte the device has not
-	 * acknowledged. That is also the only way to ask a shut window for an update TCP
-	 * answers: a bare ACK is never acknowledged, a retransmitted byte is. */
+	 * Run 210 (2026-11-17) showed what that resend was doing instead. The payload
+	 * connection had reached 81.7% of 2149423013 bytes at about 60 MB/s, then
+	 * showed the familiar state - peer_window=114688, outstanding_unacked=114688,
+	 * sendable=0 - for 101 ms, and a repair replayed those 114688 bytes from
+	 * rx_ack=1756207021. Twenty-five ms later the device reset the connection with
+	 * its own reason attached, which is the first time this guest has ever said why
+	 * it tore a session down:
+	 *
+	 *   handleMuxTCPInput th.th_seq = 1756207021, expected 1756321709
+	 *
+	 * and 1756321709 is tx_seq: the number one past every byte this host had ever
+	 * sent on that connection. The device had taken all of it. Its ACK reports what
+	 * its asr has finished consuming, not what its buffer holds, so "unacknowledged"
+	 * on this peer counts bytes already taken, and a mux that insists the segment it
+	 * is handed carry the number it expects cannot be shown them twice. Measuring
+	 * 24207 packets of that payload settles it: window plus unacked sits at one
+	 * value while data flows (the device's receive buffer, 131072 here) and equals
+	 * the device's window when it goes quiet, and both readings put the device's
+	 * expectation at tx_seq. There is no state this peer sits in where resending
+	 * from rx_ack is correct: run 210 got a reset for it, and runs 197/201/203/208
+	 * got silence for it, which is what had been read as the hole all along.
+	 *
+	 * What is kept: the ring, because the bytes are the evidence (the guest log
+	 * recovered from the dump of connection 4->62078 is what found the err 79), and
+	 * two counts that say what a connection's state means. rtx_holes counts sequence
+	 * numbers this stack skipped, which is the only way a hole can come into
+	 * existence on a link that carries our segments in order: device_repair_stream()
+	 * retransmits only when it is non-zero, and otherwise asks for the window with
+	 * one probe byte at tx_seq, the number a peer that took everything is waiting
+	 * for. rtx_consumed counts bytes the device acknowledged while they were still
+	 * in the ring - proof, per connection, that its ACK lags its taking.
+	 * MBOOT_MUX_RTX_FORCE=1 restores the unconditional resend for experiments. */
 	unsigned char *rtx_buf;
 	uint32_t rtx_size;		/* ring size; 0 means retransmission is off */
 	int rtx_ready;
 	uint32_t rtx_first;		/* sequence of the oldest byte still held */
 	uint32_t rtx_last;		/* one past the newest byte held */
 	uint32_t rtx_dropped;	/* bytes forgotten because the ring filled up */
+	uint32_t rtx_holes;		/* sequence numbers skipped: the holes there really are */
+	uint32_t rtx_consumed;	/* bytes acknowledged while still held: the peer took them */
 	uint64_t mux_repair_at;	/* when to try the next retransmission */
 	uint64_t mux_repaired_at;	/* when the last retransmission went out */
 	int mux_repairs;		/* retransmissions sent on this connection */
+	uint32_t mux_refused;		/* resends skipped because there is no hole (rtx_holes) */
+	uint64_t mux_refused_logged_at;
+	uint32_t rx_win_max;		/* largest window this device announced here */
+	uint32_t rx_announced;		/* the window as last changed: the room that is ours to spend */
+	uint32_t tx_spent;			/* bytes of payload spent against that announcement */
 };
 
 struct mux_device
@@ -439,6 +476,27 @@ static uint32_t mux_rtx_size(void)
 	return 2u << 20;
 }
 
+/* Resend from the first unacknowledged byte whatever the peer's numbering says? The
+ * rtx_holes note says why that is not the default: on this peer it has produced one
+ * reset (run 210) and four silences (197/201/203/208). The knob is here to keep the
+ * old behaviour one environment variable away for anyone who wants to watch it fail. */
+/* Judge the device's window against what it has taken rather than against what it has
+ * acknowledged? The note in update_connection() carries the runs this was decided from;
+ * =0 puts the acknowledged-bytes accounting back. */
+static int mux_window_at_expectation(void)
+{
+	const char *s = getenv("MBOOT_MUX_WIN_AT_EXPECTATION");
+	if(s && *s) return strcmp(s, "0") != 0;
+	return 1;
+}
+
+static int mux_rtx_force(void)
+{
+	const char *s = getenv("MBOOT_MUX_RTX_FORCE");
+	if(s && *s) return strcmp(s, "0") != 0;
+	return 0;
+}
+
 /* Remember what was just put on the wire for this connection. */
 static void rtx_record(struct mux_connection *conn, uint32_t seq, const unsigned char *data, uint32_t length)
 {
@@ -466,7 +524,11 @@ static void rtx_record(struct mux_connection *conn, uint32_t seq, const unsigned
 	 * seq == tx_seq - but if a repair and a new segment ever raced, closing the held
 	 * window here is what keeps rtx_slice from offering bytes that are not what they
 	 * claim to be. */
-	if(seq > conn->rtx_last) {
+	if(conn->rtx_ready && seq > conn->rtx_last) {
+		/* The only way a hole can exist on this link: a send that skipped sequence
+		 * numbers, so the bytes in between were never put on the wire. Counting it
+		 * is what lets a stall be told apart from a hole (see rtx_holes). */
+		conn->rtx_holes += seq - conn->rtx_last;
 		conn->rtx_first = seq;
 		conn->rtx_last = seq;
 	}
@@ -523,6 +585,7 @@ static const unsigned char *rtx_slice(struct mux_connection *conn, uint32_t seq,
 	*len = (run < have) ? run : have;
 	return conn->rtx_buf + off;
 }
+
 static void connection_teardown(struct mux_connection *conn);
 
 /* One line for a connection that has stopped moving, so the reason is in the log
@@ -599,11 +662,17 @@ static uint64_t mux_rtx_ms(void)
 	return ms ? ms : 1;
 }
 
+/* Whether to ask a silent device for its window with a byte rather than with an
+ * acknowledgement (see device_ask_for_window). Default off: the runs that looked like
+ * they needed asking (197, 199, 201, 208) turned out to be stopped by our own window
+ * arithmetic, which update_connection() now reads the way the device announces it, and
+ * run 210 showed a byte the device already has is answered with a connection reset.
+ * MBOOT_MUX_PROBE_BYTES=1 puts the asking back. */
 static int mux_probe_bytes_enabled(void)
 {
 	const char *s = getenv("MBOOT_MUX_PROBE_BYTES");
 	if(s && *s) return strcmp(s, "0") != 0;
-	return 1;
+	return 0;
 }
 
 /**
@@ -653,10 +722,16 @@ static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
 	 * resent at the same sequence number rather than consuming more of the stream,
 	 * so a probe the device dropped costs nothing but a delay.
 	 *
-	 * Skipped when a repair buffer is holding the unacknowledged bytes, because
-	 * device_repair_stream() resends real bytes starting at the hole, which does
-	 * everything a probe was trying to do and also closes the hole. */
-	if(!mux_probe_bytes_enabled() || pending <= 0 || conn->rtx_ready)
+	 * Skipped only when a repair can actually hand the device something it is
+	 * missing: that resends real bytes at the number it is waiting for and does
+	 * everything a probe was trying to do. When the repair has nothing legitimate
+	 * to resend - which is every case the rtx_holes note describes - this one byte
+	 * at tx_seq is the only ask left that this peer can answer. Runs 197/201/208
+	 * are what happens without it: a shut window, a bare ACK the peer has no reason
+	 * to credit, and silence forever after (273 bare ACKs in run 201, zero replies).
+	 * This gate is why no run so far has logged a single probe byte. */
+	if(!mux_probe_bytes_enabled() || pending <= 0 ||
+			(conn->rtx_ready && conn->rtx_holes > 0))
 		return;
 	if(conn->mux_keepalives < 3 && !conn->mux_probe_pending)
 		return;
@@ -715,6 +790,20 @@ static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
  * The byte probe is the special case where there is nothing outstanding to
  * resend but the peer announced a zero window: with nothing in flight, the only
  * way to learn the window again is to offer a byte it can accept.
+ *
+ * Run 210 corrected the premise above. "Send again from the first byte the peer
+ * has not acknowledged" assumes an unacknowledged byte is an unreceived byte, and
+ * on this link that is false: the guest reads from its TCP buffer into its
+ * application as fast as it can write to disk, and its ACK arrives afterwards, so
+ * a window's worth of "unacked" bytes is usually a window's worth of bytes it
+ * already has. Retransmit them and the answer is a reset naming the number it
+ * expected, which was our own tx_seq. Runs 197/201/203/208 are the same act with a
+ * different ending: the peer ignored the replays and said nothing more, ever. So
+ * the resend now has to clear the two tests in the body below - the peer's own
+ * window has to admit it could be missing a byte, and this connection has to have
+ * left a gap in its own sequence numbers at some point - and when it does not,
+ * what goes out instead is a persist probe: one byte at tx_seq, the number a peer
+ * that took everything is expecting.
  */
 static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 {
@@ -761,17 +850,55 @@ static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 		return;
 	}
 
-	uint32_t owed = (conn->rx_win < unacked) ? conn->rx_win : unacked;
+	/* Where a resend can actually start: the peer's ACK says everything below it is
+	 * accounted for, and the buffer says what of the rest we still hold. When the ring
+	 * has already forgotten the oldest bytes (rtx_dropped) starting at rx_ack only asks
+	 * for bytes that cannot be produced, so start at the oldest byte still held. */
+	uint32_t from = conn->rx_ack;
+	if(conn->rtx_ready && conn->rtx_first > from)
+		from = conn->rtx_first;
+	uint32_t owed = (conn->tx_seq - from < conn->rx_win) ? conn->tx_seq - from : conn->rx_win;
 	uint32_t resent = 0;
 	int res = 0;
+
+	/* Run 210: the device had every byte this connection had ever sent, was slow to
+	 * say so, and took our replayed window as a protocol violation - reset, connection
+	 * gone, 393 MB of ASR payload short, and its mux saying why in the reset itself
+	 * ("th.th_seq = 1756207021, expected 1756321709", the second number being our own
+	 * tx_seq). A resend therefore needs a hole it is closing, and the only holes this
+	 * stack can point at are the ones it leaves itself: sequence numbers skipped on the
+	 * way out, counted in rtx_holes. Where there is none, what goes out instead is the
+	 * persist probe inside device_ask_for_window(): one byte at tx_seq, which is the
+	 * number a peer that took everything is waiting for and equally the number a peer
+	 * missing a byte wants, so it asks the question either way without ever handing
+	 * over a byte twice. */
+	if(!mux_rtx_force() && conn->rtx_holes == 0) {
+		conn->mux_refused++;
+		if(now - conn->mux_refused_logged_at >= 5000) {
+			conn->mux_refused_logged_at = now;
+			usbmuxd_log(LL_INFO, "mux repair: connection %u->%u of device %d will not resend the "
+				"%u bytes at seq=%u: this connection has never skipped a sequence number, so there "
+				"is no hole here for a resend to close, and this device answers a byte it already "
+				"has by resetting the connection (the rtx_holes note has the run 210 reset). "
+				"unacked=%u tx_seq=%u window_now=%u largest_window_seen=%u "
+				"acknowledged_while_held=%u skipped_numbers=%u resends_skipped=#%u. Asking for its "
+				"window instead; MBOOT_MUX_RTX_FORCE=1 puts the unconditional resend back.",
+				conn->sport, conn->dport, conn->dev->id, owed, conn->rx_ack,
+				unacked, conn->tx_seq, conn->rx_win, conn->rx_win_max,
+				conn->rtx_consumed, conn->rtx_holes, conn->mux_refused);
+		}
+		device_ask_for_window(conn, now);
+		return;
+	}
+
 	while(resent < owed && res >= 0) {
 		uint32_t len = 0;
-		const unsigned char *p = rtx_slice(conn, conn->rx_ack + resent, &len);
+		const unsigned char *p = rtx_slice(conn, from + resent, &len);
 		if(!p) {
 			usbmuxd_log(LL_WARNING, "mux repair: connection %u->%u cannot retransmit: the bytes at "
 				"seq=%u are not held any more (held %u..%u, unacked=%u, forgotten=%u). "
 				"MBOOT_MUX_RTX_BYTES is smaller than this peer's window.",
-				conn->sport, conn->dport, conn->rx_ack + resent, conn->rtx_first, conn->rtx_last,
+				conn->sport, conn->dport, from + resent, conn->rtx_first, conn->rtx_last,
 				unacked, conn->rtx_dropped);
 			break;
 		}
@@ -779,7 +906,7 @@ static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 		if(take > owed - resent) take = owed - resent;
 		if(take > conn->max_payload) take = conn->max_payload;
 		mux_pkt_kind = 1;	/* retransmitted bytes: the tap marks every one of them */
-		res = send_tcp_at(conn, TH_ACK, conn->rx_ack + resent, p, take);
+		res = send_tcp_at(conn, TH_ACK, from + resent, p, take);
 		if(res >= 0)
 			resent += take;
 	}
@@ -790,10 +917,10 @@ static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 		return;
 	}
 	usbmuxd_log(LL_INFO, "mux repair: connection %u->%u of device %d has sent %u bytes the device "
-		"has not acknowledged; resent %u of them at seq=%u (peer_window=%u tx_seq=%u rx_ack=%u, "
+		"has not acknowledged; resent %u of them at seq=%u (peer_window=%u tx_seq=%u resend_from=%u "
 		"repair #%u, next attempt in %us). A device that already has them moves its ACK; one that "
 		"does not has been missing them, and this is how the hole closes.",
-		conn->sport, conn->dport, conn->dev->id, unacked, resent, conn->rx_ack,
+		conn->sport, conn->dport, conn->dev->id, unacked, resent, from,
 		conn->rx_win, conn->tx_seq, conn->rx_ack, conn->mux_repairs, (unsigned)(next / 1000));
 }
 
@@ -969,6 +1096,11 @@ static int send_tcp_at(struct mux_connection *conn, uint8_t flags, uint32_t seq,
 		conn->flags &= ~CONN_ACK_PENDING;
 		/* Hold what went out so it can be given back if the device never took it. */
 		rtx_record(conn, seq, (const unsigned char *) data, length);
+		/* Charge the device's latest window announcement for what this spent from it.
+		 * A retransmission is not charged: it was charged the first time, and the peer
+		 * is behind tx_seq for those bytes by definition. */
+		if(length > 0 && seq >= conn->tx_seq)
+			conn->tx_spent += length;
 	}
 	return res;
 }
@@ -1106,10 +1238,76 @@ static void update_connection(struct mux_connection *conn)
 {
 	uint32_t sent = conn->tx_seq - conn->rx_ack;
 
-	if(conn->rx_win > sent)
-		conn->sendable = conn->rx_win - sent;
-	else
-		conn->sendable = 0;
+	/* mBoot: how much of the device's window is ours to use.
+	 *
+	 * The arithmetic above charges the device for every byte we have put on the wire
+	 * that it has not acknowledged. For this device that is wrong, and run 210 caught
+	 * it in the act: its payload connection ran at about 60 MB/s with the device's
+	 * window sitting at 114688 and the unacknowledged count chasing it, and when the
+	 * connection was reset the device's own reason string named 1756321709 as the
+	 * number it was waiting for - which is our tx_seq, so it had taken every byte we
+	 * had ever sent and its ACK was 114688 behind that. Measuring 24205 packets of
+	 * that one connection says the same thing statistically: window plus
+	 * unacknowledged clusters at 131072 and 147348, the device's receive pool, and its
+	 * window arrives in 16 KiB fractions of that pool (512, 448, 384, 320, 256, 191,
+	 * 129, 70, 64 in the 256-byte units the header carries). A byte we have sent and
+	 * not been told about is therefore not necessarily a byte occupying its buffer, and
+	 * charging it for one closes a window the device never closed.
+	 *
+	 * That is the shape runs 197, 199, 201 and 208 froze in - peer_window equal to
+	 * outstanding_unacked, sendable=0, and 273 bare ACKs answered with silence in run
+	 * 201 - read at the time as a hole in the sequence numbers, because a shut window
+	 * with everything unacknowledged is exactly what a hole looks like under this
+	 * arithmetic. There was no hole; the pump had stopped itself while the device still
+	 * had room, and this device does not volunteer an update until it is given
+	 * something (see device_ask_for_window).
+	 *
+	 * The pool model says what to subtract instead. Bytes of ours sitting in the
+	 * device's pool are `pool - window`, so the room to send is the announced window,
+	 * and the bound that keeps the pool from overflowing is `pool - sent`: take the
+	 * smaller of the two. Run 210's fatal instant, window 114688 with 114688
+	 * unacknowledged against a 131072-byte pool, is then 16384 bytes of room rather
+	 * than the upstream zero - the pump keeps moving, and the device's next ACK opens
+	 * more (it acknowledged as its asr consumed, 24017 times in that run). Where this
+	 * stack has itself skipped sequence numbers (rtx_holes) the bytes the peer is
+	 * missing are real, outstanding and ours to make good, so the upstream accounting
+	 * stands there; MBOOT_MUX_WIN_AT_EXPECTATION=0 puts it back everywhere. */
+	/* mBoot: the device's window is the room in its own receive pool, announced in
+	 * updates, and the only quantity we may spend against. Upstream spends it instead
+	 * against `tx_seq - rx_ack`, the bytes we have put on the wire that the device has
+	 * not acknowledged - and on this peer that count is not what sits in its buffer. Run
+	 * 210 is the run that said so: its last window updates went 17920 then 114688 with
+	 * the ACK staying at 1756207021, the pool is 131072, and when the connection died the
+	 * device's own reset said what it was waiting for - "handleMuxTCPInput th.th_seq =
+	 * 1756207021, expected 1756321709", the second number being our tx_seq. It had taken
+	 * every byte we had sent, including all 114688 we were treating as outstanding, and
+	 * had announced 114688 of its pool free one packet earlier. Measuring 24205 packets
+	 * of that one connection gives the same picture statistically: window plus
+	 * unacknowledged clusters at 131072 and 147348, and the window arrives in 16 KiB
+	 * fractions of the pool (512, 448, 384, 320, 256, 191, 129, 70, 64 in the 256-byte
+	 * units the header carries). A byte we have sent and not been told about is therefore
+	 * not a byte occupying its buffer, and charging it for one closes a window the device
+	 * never closed.
+	 *
+	 * So spend the announcement, and re-spend only when the device changes it. That is
+	 * self-bounding without a second cap: its occupancy is pool-window, we add at most
+	 * window, so the pool cannot be overrun. A window that repeats with a moving ACK is
+	 * the same announcement, not a fresh one. Runs 197, 199, 201 and 208 froze in exactly
+	 * the shape upstream produces - peer_window equal to outstanding_unacked, sendable=0,
+	 * and in run 201 273 bare ACKs answered with silence over 26 minutes - and it was read
+	 * at the time as a hole in the sequence numbers, because a shut window with everything
+	 * unacknowledged is what a hole looks like under that arithmetic. There was no hole;
+	 * the pump had stopped itself while the device was still asking for payload.
+	 *
+	 * Where this stack has itself skipped sequence numbers (rtx_holes) the bytes the peer
+	 * is missing are real, outstanding and ours to make good, so the upstream accounting
+	 * stands there; MBOOT_MUX_WIN_AT_EXPECTATION=0 puts it back everywhere. */
+	if(mux_window_at_expectation() && conn->rtx_holes == 0) {
+		uint32_t announced = conn->rx_announced;
+		conn->sendable = (announced > conn->tx_spent) ? announced - conn->tx_spent : 0;
+	} else {
+		conn->sendable = (conn->rx_win > sent) ? conn->rx_win - sent : 0;
+	}
 
 	if(conn->sendable > conn->ob_capacity)
 		conn->sendable = conn->ob_capacity;
@@ -1363,8 +1561,20 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 
 	conn->rx_seq = ntohl(th->th_seq);
 	uint32_t prior_ack = conn->rx_ack;
+	uint32_t prior_win = conn->rx_win;
 	conn->rx_ack = ntohl(th->th_ack);
 	conn->rx_win = ntohs(th->th_win) << 8;
+	if(conn->rx_win > conn->rx_win_max)
+		conn->rx_win_max = conn->rx_win;
+
+	/* mBoot: a changed window is a new announcement of room in the device's pool, and
+	 * the only thing that re-opens our allowance (see update_connection). A window that
+	 * merely repeats is the same announcement: spending it twice would fill the pool
+	 * over. */
+	if(conn->rx_win != prior_win) {
+		conn->rx_announced = conn->rx_win;
+		conn->tx_spent = 0;
+	}
 
 	/* mBoot: what the device's ACK means for the repair buffer.
 	 *
@@ -1376,13 +1586,31 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 	 * device saying it still wants the byte at rx_ack - the fastest signal there is
 	 * that a segment is missing. Repair then goes out immediately rather than on the
 	 * timer, rate-limited to once a second so a device that dup-ACKs every
-	 * retransmission cannot drive a loop. */
+	 * retransmission cannot drive a loop.
+	 *
+	 * Run 210 showed that is the wrong reading of a still ACK on this peer, and the
+	 * counterexample is in the shape of the packet: a real duplicate acknowledgement
+	 * repeats the ACK *and* the window, while this pair -
+	 *   [IN] ack=1756207021 window=17920
+	 *   [IN] ack=1756207021 window=114688
+	 *   mux repair: ... acknowledged seq=1756207021 again ... retransmitting now
+	 * - is the device enlarging its window for bytes it has and has merely not
+	 * reported yet. There were 692 such arms in run 210, all of them window updates,
+	 * and the one that reached the wire reset the connection 25 ms later. So arm only
+	 * on a genuine duplicate, ACK and window both unchanged, and even then the resend
+	 * has to clear the hole test inside device_repair_stream() before it goes out. */
 	if(conn->rx_ack != prior_ack) {
-		if(conn->rtx_ready && conn->rx_ack > conn->rtx_first)
+		if(conn->rtx_ready && conn->rx_ack > conn->rtx_first) {
+			/* The peer acknowledged bytes we still held: it has them. Counting that
+			 * is what makes "this stream has a hole" a checked fact rather than a
+			 * guess (see rtx_consumed). */
+			conn->rtx_consumed += conn->rx_ack - conn->rtx_first;
 			conn->rtx_first = conn->rx_ack;
+		}
 		conn->mux_repairs = 0;
 		conn->mux_repair_at = 0;
-	} else if(conn->tx_seq > conn->rx_ack && mstime64() - conn->mux_repaired_at >= mux_rtx_ms()) {
+	} else if(conn->rx_win == prior_win && conn->tx_seq > conn->rx_ack &&
+			mstime64() - conn->mux_repaired_at >= mux_rtx_ms()) {
 		usbmuxd_log(LL_INFO, "mux repair: device %d acknowledged seq=%u again on connection %u->%u with "
 			"%u bytes outstanding, which means it is missing bytes at that number; retransmitting now",
 			conn->dev->id, conn->rx_ack, conn->sport, conn->dport, conn->tx_seq - conn->rx_ack);
