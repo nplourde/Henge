@@ -52,6 +52,11 @@ struct ipsw_file_handle {
 	struct zip_file* zfile;
 	uint64_t size;
 	int seekable;
+	/* Which entry zfile is reading, and where the inflated copy of it went
+	 * if a seek ever forced one (see make_zip_entry_seekable). */
+	char *zname;
+	int64_t zindex;   /* zip_int64_t; kept as an int64_t so this header needs no zip.h */
+	char *spill_path;
 };
 typedef struct ipsw_file_handle* ipsw_file_handle_t;
 

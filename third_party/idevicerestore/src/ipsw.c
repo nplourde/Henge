@@ -33,6 +33,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <inttypes.h>
+#include <time.h>
 #include <zip.h>
 
 #include <libimobiledevice-glue/sha.h>
@@ -1458,6 +1460,34 @@ ipsw_file_handle_t ipsw_file_open(ipsw_archive_t ipsw, const char* path)
 		handle->size = zst.size;
 		handle->seekable = (zst.comp_method == ZIP_CM_STORE);
 		handle->zip = zip;
+		handle->zindex = (int64_t) zindex;
+		handle->zname = strdup(path);
+
+		/* A DEFLATE entry has no seekable reading - libzip gives back a stream.
+		 * Anything that later seeks into it has to be inflated to a plain file
+		 * first (make_zip_entry_seekable), and asr does exactly that, so decide
+		 * now where that copy would live: MBOOT_IPSW_SPILL_DIR, else TMPDIR,
+		 * else /tmp. Named after archive and entry, and kept: the next attempt
+		 * wants the same bytes. */
+		if (!handle->seekable) {
+			const char *dir = getenv("MBOOT_IPSW_SPILL_DIR");
+			if (!dir || !*dir) dir = getenv("TMPDIR");
+			if (!dir || !*dir) dir = "/tmp";
+			const char *abase = strrchr(ipsw->path, '/');
+			abase = abase ? abase + 1 : ipsw->path;
+			const char *ebase = strrchr(path, '/');
+			ebase = ebase ? ebase + 1 : path;
+			size_t need = strlen(dir) + strlen(abase) + strlen(ebase) + 32;
+			char *spill = malloc(need);
+			if (spill) {
+				snprintf(spill, need, "%s/%s.%s.inflated", dir, abase, ebase);
+				for (char *p = spill + strlen(dir) + 1; *p; p++)
+					if (*p == '/') *p = '_';
+				handle->spill_path = spill;
+			} else {
+				free(spill);
+			}
+		}
 	} else {
 		struct stat st;
 		char *filepath = build_path(ipsw->path, path);
@@ -1479,12 +1509,143 @@ void ipsw_file_close(ipsw_file_handle_t handle)
 {
 	if (handle && handle->zfile) {
 		zip_fclose(handle->zfile);
+	}
+	if (handle && handle->zip) {
 		zip_unchange_all(handle->zip);
 		zip_close(handle->zip);
-	} else if (handle && handle->file) {
+	}
+	if (handle && handle->file) {
 		fclose(handle->file);
 	}
+	/* The inflated copy is deliberately left where it is: see
+	 * make_zip_entry_seekable. */
+	if (handle) {
+		free(handle->zname);
+		free(handle->spill_path);
+	}
 	free(handle);
+}
+
+/* Inflate a compressed entry of the archive into a plain file, and make this
+ * handle read that file instead. Called the first time something seeks into an
+ * entry that was stored compressed, because there is no other way to answer a
+ * seek on a stream.
+ *
+ * The one who asks, in this project, is always asr: before it will take a
+ * filesystem it asks for the tail of the dmg (run 200: offset 2149421737 of
+ * 2149423013 - 1276 bytes from the end, the dmg's own trailer), and the payload
+ * then runs from offset 0 again. Upstream's answer was to call zip_fseek, which
+ * fails on a DEFLATE entry, and the whole filesystem phase then died with
+ * "Unable to seek to OOB offset" (run 200) or with a window that closed and
+ * never reopened after 425 MB of payload (runs 197, 199 - see the attempt
+ * record: that was partly a different bug, in our own usbmuxd).
+ *
+ * The copy is kept after the handle closes, under the name this entry maps to,
+ * because every attempt at this part of a restore asks for the same bytes; a
+ * copy whose length already matches the entry is used as it stands. Set
+ * MBOOT_IPSW_SPILL_REUSE=0 to inflate again. */
+static int make_zip_entry_seekable(ipsw_file_handle_t handle)
+{
+	if (!handle)
+		return -1;
+	if (!handle->zfile)
+		return 0; /* already file-backed */
+	if (!handle->spill_path) {
+		logger(LL_ERROR, "ipsw: '%s' is compressed and needs random access, but no spill directory is available\n", handle->zname ? handle->zname : "?");
+		return -1;
+	}
+
+	struct stat st;
+	int reuse = 0;
+	const char *reuse_env = getenv("MBOOT_IPSW_SPILL_REUSE");
+	if (!(reuse_env && !strcmp(reuse_env, "0")) &&
+	    stat(handle->spill_path, &st) == 0 && (uint64_t) st.st_size == handle->size) {
+		reuse = 1;
+	}
+
+	if (!reuse) {
+		size_t n = strlen(handle->spill_path) + 32;
+		char *tmp = malloc(n);
+		if (!tmp)
+			return -1;
+		snprintf(tmp, n, "%s.partial%ld", handle->spill_path, (long) getpid());
+
+		FILE *out = fopen(tmp, "wb");
+		if (!out) {
+			logger(LL_ERROR, "ipsw: could not write '%s': %s\n", tmp, strerror(errno));
+			free(tmp);
+			return -1;
+		}
+
+		/* Start the entry from its beginning, whatever its stream had read. */
+		zip_fclose(handle->zfile);
+		handle->zfile = zip_fopen_index(handle->zip, (zip_int64_t) handle->zindex, 0);
+		if (!handle->zfile) {
+			logger(LL_ERROR, "ipsw: zip_fopen_index('%s') failed\n", handle->zname);
+			fclose(out);
+			unlink(tmp);
+			free(tmp);
+			return -1;
+		}
+
+		size_t chunk = (size_t) 1 << 20;
+		char *buf = malloc(chunk);
+		uint64_t done = 0;
+		int failed = 0;
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while (done < handle->size) {
+			size_t want = (handle->size - done < chunk) ? (size_t) (handle->size - done) : chunk;
+			zip_int64_t got = zip_fread(handle->zfile, buf, want);
+			if (got <= 0 || fwrite(buf, 1, (size_t) got, out) != (size_t) got) {
+				failed = 1;
+				break;
+			}
+			done += (uint64_t) got;
+		}
+		free(buf);
+		zip_fclose(handle->zfile);
+		handle->zfile = NULL;
+		fclose(out);
+
+		if (failed || done != handle->size) {
+			logger(LL_ERROR, "ipsw: inflating '%s' into '%s' stopped after %" PRIu64 " of %" PRIu64 " bytes\n",
+				 handle->zname, tmp, done, handle->size);
+			unlink(tmp);
+			free(tmp);
+			return -1;
+		}
+		if (rename(tmp, handle->spill_path) != 0) {
+			logger(LL_ERROR, "ipsw: rename('%s', '%s'): %s\n", tmp, handle->spill_path, strerror(errno));
+			unlink(tmp);
+			free(tmp);
+			return -1;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		long secs = (long) (t1.tv_sec - t0.tv_sec);
+		logger(LL_INFO, "ipsw: '%s' is compressed inside the archive and something seeks into it, so it is now inflated to '%s': %" PRIu64 " bytes in %ld s\n",
+			 handle->zname, handle->spill_path, done, secs);
+		free(tmp);
+	} else {
+		logger(LL_INFO, "ipsw: reusing the inflated copy of '%s' already at '%s' (%" PRIu64 " bytes)\n",
+			 handle->zname, handle->spill_path, handle->size);
+	}
+
+	/* Both paths end here holding no stream: ipsw_file_read() and
+	 * ipsw_file_tell() look at zfile first, so leaving it open would keep
+	 * reading the compressed entry while the seek went to the file. */
+	if (handle->zfile) {
+		zip_fclose(handle->zfile);
+		handle->zfile = NULL;
+	}
+
+	handle->file = fopen(handle->spill_path, "rb");
+	if (!handle->file) {
+		logger(LL_ERROR, "ipsw: fopen('%s'): %s\n", handle->spill_path, strerror(errno));
+		return -1;
+	}
+	handle->seekable = 1;
+	return 0;
 }
 
 uint64_t ipsw_file_size(ipsw_file_handle_t handle)
@@ -1511,8 +1672,16 @@ int64_t ipsw_file_read(ipsw_file_handle_t handle, void* buffer, size_t size)
 int ipsw_file_seek(ipsw_file_handle_t handle, int64_t offset, int whence)
 {
 	if (handle && handle->zfile) {
-		return zip_fseek(handle->zfile, offset, whence);
-	} else if (handle && handle->file) {
+		if (!handle->seekable) {
+			/* A stream cannot be seeked. Inflate the entry and take the
+			 * seek from the file instead. */
+			if (make_zip_entry_seekable(handle) < 0)
+				return -1;
+		} else {
+			return zip_fseek(handle->zfile, offset, whence);
+		}
+	}
+	if (handle && handle->file) {
 #ifdef WIN32
 		if (whence == SEEK_SET) {
 			rewind(handle->file);
