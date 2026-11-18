@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "idevicerestore/src/idevicerestore.h"
@@ -81,11 +82,31 @@ static void *restore_thread(void *arg) {
      * (log_level is a global, and its default stops at LL_INFO, which is why an
      * attempt can end with no line at all between "Waiting for device to enter
      * restore mode" and silence) and libimobiledevice's debug_info channel, which
-     * is where the service connection and plist exchange actually happen. */
-    if (getenv("MBOOT_IDEVICE_LOG")) {
-        log_level = LL_DEBUG;
-        idevice_set_debug_level(4);
-        fprintf(stderr, "install: idevicerestore log_level=debug, libimobiledevice debug=4\n");
+     * is where the service connection and plist exchange actually happen.
+     * It takes a level name (error|warning|notice|info|verbose|debug); any other
+     * non-empty value means debug, which is what it always meant. Run 197 is the
+     * argument for running a stall with this on: it froze in the middle of a
+     * filesystem payload and the transcript contained nothing about what the
+     * guest's asr was saying while it froze, because that exchange is only
+     * printed at LL_DEBUG. */
+    const char *mboot_idev_log = getenv("MBOOT_IDEVICE_LOG");
+    if (mboot_idev_log && *mboot_idev_log) {
+        static const struct { const char *name; enum loglevel level; } mboot_levels[] = {
+            { "error", LL_ERROR }, { "warning", LL_WARNING }, { "notice", LL_NOTICE },
+            { "info", LL_INFO }, { "verbose", LL_VERBOSE }, { "debug", LL_DEBUG }
+        };
+        enum loglevel wanted = LL_DEBUG;
+        for (unsigned i = 0; i < sizeof(mboot_levels) / sizeof(mboot_levels[0]); i++) {
+            if (!strcasecmp(mboot_idev_log, mboot_levels[i].name)) {
+                wanted = mboot_levels[i].level;
+                break;
+            }
+        }
+        log_level = wanted;
+        idevice_set_debug_level(wanted == LL_DEBUG ? 4 : 0);
+        fprintf(stderr, "install: idevicerestore log_level=%s, libimobiledevice debug=%d\n",
+                (wanted == LL_DEBUG ? "debug" : (wanted == LL_VERBOSE ? "verbose" : "lower")),
+                wanted == LL_DEBUG ? 4 : 0);
     }
     idevicerestore_set_flags(c, flags);
     idevicerestore_set_ipsw(c, g_ipsw);

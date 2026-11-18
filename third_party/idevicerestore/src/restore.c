@@ -1039,7 +1039,37 @@ int restore_send_filesystem(struct idevicerestore_client_t* client, plist_t mess
 
 	logger(LL_INFO, "About to send filesystem...\n");
 
-	if (build_identity_get_component_path(client->restore->build_identity, "OS", &fsname) < 0) {
+	/* Which component answers this request? The device asks for a *named*
+	   piece of data and both names seen so far land in this function, but
+	   they are not the same image:
+	     SystemImageData      -> the macOS system volume image ("OS")
+	     RecoveryOSASRImage   -> the image whose ASR stream recreates
+	                            RecoveryOS in the update volume, which in a
+	                            UniversalMac build identity is the BaseSystem
+	                            dmg (022-17071-094.dmg here: 2 GiB, and its
+	                            trust cache travels beside it as
+	                            Ap,BaseSystemTrustCache).
+	   Upstream answers both with "OS" (restore.c has one hardcoded name), so
+	   for RecoveryOSASRImage it pushes the multi-gigabyte system volume into
+	   a small update volume. MBOOT_RECOVERYOS_COMPONENT names the component
+	   to use for that request; leaving it unset keeps upstream's behaviour.
+	   The choice is logged either way, with the size, because run 197 died
+	   inside a payload send whose meaning was never written down. */
+	const char* component = "OS";
+	char* data_type = NULL;
+	plist_t dtype_node = plist_dict_get_item(message, "DataType");
+	if (dtype_node && PLIST_STRING == plist_get_node_type(dtype_node)) {
+		plist_get_string_val(dtype_node, &data_type);
+	}
+	if (data_type && !strcmp(data_type, "RecoveryOSASRImage")) {
+		const char* env = getenv("MBOOT_RECOVERYOS_COMPONENT");
+		if (env && *env) {
+			component = env;
+		}
+	}
+	logger(LL_INFO, "Answering DataType=%s with build identity component '%s'\n", (data_type ? data_type : "(none)"), component);
+
+	if (build_identity_get_component_path(client->restore->build_identity, component, &fsname) < 0) {
 		logger(LL_ERROR, "Unable to get path for filesystem component\n");
 		return -1;
 	}
@@ -1056,6 +1086,10 @@ int restore_send_filesystem(struct idevicerestore_client_t* client, plist_t mess
 	if (!file) {
 		logger(LL_ERROR, "Unable to open '%s' in ipsw\n", fsname);
 		free(fsname);
+	}
+	if (data_type) free(data_type);
+	if (file) {
+		logger(LL_INFO, "Filesystem to send: component '%s' = %s (%" PRIu64 " bytes)\n", component, fsname, (uint64_t)ipsw_file_size(file));
 	}
 
 	uint16_t asr_port = (uint16_t)plist_dict_get_uint(message, "DataPort");
@@ -1082,9 +1116,11 @@ int restore_send_filesystem(struct idevicerestore_client_t* client, plist_t mess
 	}
 	logger(LL_INFO, "Filesystem validated\n");
 
-	if (asr_port == ASR_DEFAULT_PORT) {
-		asr_set_progress_callback(asr, restore_asr_progress_cb, client);
-	}
+	/* Upstream only reports progress for the default ASR port. This guest
+	   asked for the image on port 12346, so run 197 pushed 425 MB of payload
+	   with no progress output at all - the transfer looked frozen or alive
+	   depending on which side of the pipe you happened to watch. */
+	asr_set_progress_callback(asr, restore_asr_progress_cb, client);
 
 	// once the target filesystem has been validated, ASR then requests the
 	// entire filesystem to be sent.

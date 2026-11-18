@@ -49,6 +49,28 @@
 #define ASR_PAYLOAD_CHUNK_SIZE 131072
 #define ASR_CHECKSUM_CHUNK_SIZE 131072
 
+/* HengeVM: how long one wait for the device's side of the ASR conversation may
+   take. Upstream ends up in libusbmuxd's usbmuxd_recv(), which gives up after
+   5 s; that is a timeout tuned for a phone on a USB port. Here the peer is a
+   whole macOS guest emulated in software, and its asr has to be forked, run
+   and reach its listen socket before it writes the Initiate greeting - under
+   TCG that comfortably exceeds 5 s (run 198 died exactly there: the
+   connection opened, the guest answered nothing for 5 s, we treated that as
+   an error and tore the connection down). MBOOT_ASR_RECV_MS overrides. */
+#define ASR_RECV_TIMEOUT_MS 300000
+
+static unsigned int asr_recv_timeout_ms(void)
+{
+	const char *env = getenv("MBOOT_ASR_RECV_MS");
+	if (env && *env) {
+		int ms = atoi(env);
+		if (ms >= 0) {
+			return (unsigned int)ms;
+		}
+	}
+	return ASR_RECV_TIMEOUT_MS;
+}
+
 int asr_open_with_timeout(idevice_t device, asr_client_t* asr, uint16_t port)
 {
 	int i = 0;
@@ -144,9 +166,10 @@ int asr_receive(asr_client_t asr, plist_t* data)
 		return -1;
 	}
 
-	device_error = idevice_connection_receive(asr->connection, buffer, ASR_BUFFER_SIZE, &size);
-	if (device_error != IDEVICE_E_SUCCESS) {
-		logger(LL_ERROR, "Unable to receive data from ASR\n");
+	unsigned int timeout_ms = asr_recv_timeout_ms();
+	idevice_error_t recv_error = idevice_connection_receive_timeout(asr->connection, buffer, ASR_BUFFER_SIZE, &size, timeout_ms);
+	if (recv_error != IDEVICE_E_SUCCESS) {
+		logger(LL_ERROR, "Unable to receive data from ASR (waited %u ms, error %d)\n", timeout_ms, recv_error);
 		free(buffer);
 		return -1;
 	}
@@ -185,6 +208,7 @@ int asr_send_buffer(asr_client_t asr, const void* data, size_t size)
 	   10 minutes (upstream gives up on the first one). */
 	size_t done = 0;
 	time_t last = time(NULL);
+	time_t last_probe = 0;
 	while (done < size) {
 		uint32_t bytes = 0;
 		idevice_error_t device_error = idevice_connection_send(asr->connection, (const char*)data + done, (uint32_t)(size - done), &bytes);
@@ -197,6 +221,33 @@ int asr_send_buffer(asr_client_t asr, const void* data, size_t size)
 		if (device_error == IDEVICE_E_NO_DEVICE || device_error == IDEVICE_E_SSL_ERROR || time(NULL) - last > 600) {
 			logger(LL_ERROR, "Unable to send data to ASR. Sent %zu of %zu bytes (error %d).\n", done, size, device_error);
 			return -1;
+		}
+		/* HengeVM: a stalled payload send is the one moment when the device
+		   almost certainly has something to say and nobody is listening. The
+		   guest's asr reports its own progress and errors on the reverse half
+		   of this connection, so "we have sent N bytes and the peer will take
+		   no more" is only explainable if we read it (run 197 froze with the
+		   device's last 12.5 KB of ASR text sitting unread in a socket
+		   buffer). Only ever done during the payload phase, where commands
+		   are not interleaved, and never while a chunk is mid-flight from a
+		   different phase. */
+		if (asr->payload_phase && time(NULL) - last >= 2 && time(NULL) - last_probe >= 15) {
+			last_probe = time(NULL);
+			char probe[ASR_BUFFER_SIZE];
+			uint32_t got = 0;
+			idevice_error_t probe_error = idevice_connection_receive_timeout(asr->connection, probe, sizeof(probe) - 1, &got, 0);
+			if (probe_error == IDEVICE_E_SUCCESS && got > 0) {
+				probe[got] = '\0';
+				logger(LL_INFO, "ASR said while we were stalled at %zu of %zu bytes: %.*s\n", done, size, (int)(got < 4000 ? got : 4000), (const char*)probe);
+				plist_t said = NULL;
+				plist_from_xml(probe, got, &said);
+				if (said) {
+					logger_dump_plist(LL_INFO, said, 1);
+					plist_free(said);
+				}
+			} else {
+				logger(LL_INFO, "ASR said nothing while we were stalled at %zu of %zu bytes (probe error %d)\n", done, size, probe_error);
+			}
 		}
 		usleep(20000);
 	}
@@ -380,6 +431,10 @@ int asr_send_payload(asr_client_t asr, ipsw_file_handle_t file)
 
 	data = (char*)malloc(ASR_PAYLOAD_CHUNK_SIZE + 20);
 
+	/* from here we own the connection and nothing else reads the reverse
+	   direction, so asr_send_buffer() may report what the device says. */
+	asr->payload_phase = 1;
+
 	i = length;
 	int retry = 10;
 	while(i > 0 && retry >= 0) {
@@ -418,5 +473,6 @@ int asr_send_payload(asr_client_t asr, ipsw_file_handle_t file)
 	}
 
 	free(data);
+	asr->payload_phase = 0;
 	return (i == 0) ? 0 : -1;
 }

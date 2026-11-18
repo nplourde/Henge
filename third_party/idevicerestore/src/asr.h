@@ -40,6 +40,11 @@ struct asr_client {
 	int lastprogress;
 	asr_progress_cb_t progress_cb;
 	void* progress_cb_data;
+	/* Set while asr_send_payload() owns the connection: nothing else is going
+	   to read the reverse direction, so asr_send_buffer() may drain and print
+	   whatever the device says. Outside the payload phase that would steal a
+	   command (Initiate/OOBData/Payload) that asr_perform_validation() needs. */
+	uint8_t payload_phase;
 };
 typedef struct asr_client *asr_client_t;
 
