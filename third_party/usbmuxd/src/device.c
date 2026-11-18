@@ -483,11 +483,14 @@ static uint32_t mux_rtx_size(void)
 /* Judge the device's window against what it has taken rather than against what it has
  * acknowledged? The note in update_connection() carries the runs this was decided from;
  * =0 puts the acknowledged-bytes accounting back. */
-static int mux_window_at_expectation(void)
+/* Whether to spend the device's announced window as a budget that is re-opened only
+ * when the device changes it, rather than against the bytes we have put on the wire and
+ * not yet been acknowledged. Run 213 is why the answer is no by default. */
+static int mux_spend_announcement(void)
 {
-	const char *s = getenv("MBOOT_MUX_WIN_AT_EXPECTATION");
+	const char *s = getenv("MBOOT_MUX_SPEND_ANNOUNCEMENT");
 	if(s && *s) return strcmp(s, "0") != 0;
-	return 1;
+	return 0;
 }
 
 static int mux_rtx_force(void)
@@ -668,11 +671,21 @@ static uint64_t mux_rtx_ms(void)
  * arithmetic, which update_connection() now reads the way the device announces it, and
  * run 210 showed a byte the device already has is answered with a connection reset.
  * MBOOT_MUX_PROBE_BYTES=1 puts the asking back. */
+/* Ask a silent peer for a window with one byte at tx_seq, outside the window it
+ * announced. Run 215 is the state this exists for: the payload connection had 114688
+ * bytes unacknowledged against an announced window of 114688 - room zero by any honest
+ * arithmetic - after a window that had been moving (98304, 81920, 65536) as the device
+ * consumed, and then mutual silence: we had nothing the window allowed, the device had
+ * nothing new to report until we sent something. A bare ACK asks for nothing and was
+ * answered with nothing eight seconds apart, forever. The byte at tx_seq is the next
+ * number a device that took everything is waiting for, which is why this is safe here
+ * where run 210's resend of 114688 bytes at rx_ack was not: that one started a hundred
+ * thousand bytes below what the device expected, and its reset said so. */
 static int mux_probe_bytes_enabled(void)
 {
 	const char *s = getenv("MBOOT_MUX_PROBE_BYTES");
 	if(s && *s) return strcmp(s, "0") != 0;
-	return 0;
+	return 1;
 }
 
 /**
@@ -1271,7 +1284,7 @@ static void update_connection(struct mux_connection *conn)
 	 * more (it acknowledged as its asr consumed, 24017 times in that run). Where this
 	 * stack has itself skipped sequence numbers (rtx_holes) the bytes the peer is
 	 * missing are real, outstanding and ours to make good, so the upstream accounting
-	 * stands there; MBOOT_MUX_WIN_AT_EXPECTATION=0 puts it back everywhere. */
+	 * stands there; MBOOT_MUX_SPEND_ANNOUNCEMENT=1 is what selects the other accounting now. */
 	/* mBoot: the device's window is the room in its own receive pool, announced in
 	 * updates, and the only quantity we may spend against. Upstream spends it instead
 	 * against `tx_seq - rx_ack`, the bytes we have put on the wire that the device has
@@ -1299,10 +1312,32 @@ static void update_connection(struct mux_connection *conn)
 	 * unacknowledged is what a hole looks like under that arithmetic. There was no hole;
 	 * the pump had stopped itself while the device was still asking for payload.
 	 *
-	 * Where this stack has itself skipped sequence numbers (rtx_holes) the bytes the peer
-	 * is missing are real, outstanding and ours to make good, so the upstream accounting
-	 * stands there; MBOOT_MUX_WIN_AT_EXPECTATION=0 puts it back everywhere. */
-	if(mux_window_at_expectation() && conn->rtx_holes == 0) {
+	 * Run 213 tried spending the announcement, and stopped the pump a second way. It got
+	 * further than any run before it: the firmware phase went across on connection 4->62078,
+	 * the ASR connection 5->12346 opened, 245761 bytes of payload went, and then both
+	 * connections fell silent at the same instant -
+	 *
+	 *   mux stall: connection 4->62078 ... has not moved for 85s: sendable=0
+	 *   outstanding_unacked=32912 peer_window=98304
+	 *
+	 * A window of 98304 with 32912 unacknowledged is 65392 bytes of room under any
+	 * arithmetic that subtracts what is on the wire, and spending the announcement reported
+	 * none. The reason is that a device which consumes, acknowledges, and leaves its window
+	 * field unchanged is the ordinary case rather than the pathological one: its socket
+	 * buffer drains back to the same free amount, the window repeats, and `tx_spent` - which
+	 * comes down only when the device changes its announcement, never when it acknowledges -
+	 * climbs past it. The pump closed a door the device had never shut, and the deadlock
+	 * showed up in the shim's own warning: the device's last IN poll, `usb -> req in
+	 * ep=0x81 len=16384` at 09:26:58, was still unanswered five and a half minutes later
+	 * (`ep=0x81 IN transfer of 16384 bytes still waiting after 235000ms`) while the device
+	 * went on writing 36-byte acknowledgements to us which the shim took and this side had
+	 * no room to answer. So the announcement is not the budget. MBOOT_MUX_SPEND_ANNOUNCEMENT=1
+	 * puts it back.
+	 *
+	 * Where this stack has itself skipped sequence numbers (rtx_holes) the bytes the peer is
+	 * missing are real, outstanding and ours to make good, and the accounting below is the
+	 * same either way. */
+	if(mux_spend_announcement() && conn->rtx_holes == 0) {
 		uint32_t announced = conn->rx_announced;
 		conn->sendable = (announced > conn->tx_spent) ? announced - conn->tx_spent : 0;
 	} else {
