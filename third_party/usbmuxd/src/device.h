@@ -48,6 +48,12 @@ int device_get_list(int include_hidden, struct device_info **devices);
 
 int device_get_timeout(void);
 void device_check_timeouts(void);
+/* Run the new-socket requests that device_check_timeouts() recorded for its
+ * liveness probe. Kept separate because device_start_connect() takes
+ * device_list_mutex, which the sweep already holds: run 228 called it from
+ * inside the sweep and stood the whole mux there. Call this right after
+ * device_check_timeouts(), from outside that lock. */
+void device_service_liveness(void);
 
 void device_init(void);
 void device_kill_connections(void);

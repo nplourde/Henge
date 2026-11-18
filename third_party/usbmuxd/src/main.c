@@ -363,6 +363,9 @@ static int main_loop(int listenfd)
 				return -1;
 			}
 			device_check_timeouts();
+			/* Outside device_check_timeouts(), on purpose: a connection request
+			 * takes device_list_mutex, which that sweep holds (run 228). */
+			device_service_liveness();
 		} else {
 			int done_usb = 0;
 			for(i=0; i<pollfds.count; i++) {

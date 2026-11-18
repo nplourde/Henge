@@ -264,6 +264,7 @@ struct mux_device
 	/* mBoot: the state of the liveness connect probe below (mux_liveness_probe). */
 	uint64_t liveness_at, liveness_probe_at;
 	uint16_t liveness_port;
+	uint16_t liveness_request;	/* a connect the sweep asked for, to be run outside its lock */
 	void *preflight_cb_data;
 	int version;
 	uint16_t rx_seq;
@@ -1355,15 +1356,19 @@ static void mux_liveness_probe(struct mux_device *dev, uint64_t ct)
 	dev->liveness_at = ct;
 	dev->liveness_port = mux_liveness_port();
 	dev->liveness_probe_at = ct;
+	/* Not device_start_connect() from here: the sweep holds device_list_mutex and
+	 * that function takes it again. Run 228 found out by standing still: the probe
+	 * line appeared and nothing after it ever did, and gdb found the main loop
+	 * parked on that same mutex at get_mux_device_for_id (device.c:956) with every
+	 * worker idle behind it - so no probe byte, no resend and no SYN ever reached
+	 * the bus, and the answer this probe was built to read could not arrive. The
+	 * request is recorded here and served by device_service_liveness() from the
+	 * caller, outside the lock. */
+	dev->liveness_request = dev->liveness_port;
 	usbmuxd_log(LL_INFO, "mux liveness: port %u of device %d has not moved for %us, so open a "
 			"second connection to port %u of the same device and ask whether its TCP stack "
 			"will take a new socket at all", (unsigned)stuck_port, dev->id,
 			(unsigned)stuck_for, (unsigned)dev->liveness_port);
-	if(device_start_connect(dev->id, dev->liveness_port, NULL) != 0) {
-		usbmuxd_log(LL_INFO, "mux liveness: could not send the SYN for port %u of device %d",
-				(unsigned)dev->liveness_port, dev->id);
-		dev->liveness_probe_at = 0;
-	}
 }
 
 /**
@@ -2230,6 +2235,33 @@ int device_get_timeout(void)
 			t = (int)rtx;
 	}
 	return t;
+}
+
+void device_service_liveness(void)
+{
+	/* Connect requests recorded by the sweep are run here, outside
+	 * device_list_mutex, because device_start_connect() takes that lock (see
+	 * mux_liveness_probe and run 228). */
+	struct { int id; uint16_t port; } want[8];
+	int n = 0;
+	mutex_lock(&device_list_mutex);
+	FOREACH(struct mux_device *dev, &device_list) {
+		if(dev->state == MUXDEV_ACTIVE && dev->liveness_request) {
+			if(n < (int)(sizeof want / sizeof want[0])) {
+				want[n].id = dev->id;
+				want[n].port = dev->liveness_request;
+				n++;
+			}
+			dev->liveness_request = 0;
+		}
+	} ENDFOREACH
+	mutex_unlock(&device_list_mutex);
+	for(int i = 0; i < n; i++) {
+		if(device_start_connect(want[i].id, want[i].port, NULL) != 0) {
+			usbmuxd_log(LL_INFO, "mux liveness: could not send the SYN for port %u of device %d",
+					(unsigned)want[i].port, want[i].id);
+		}
+	}
 }
 
 void device_check_timeouts(void)
