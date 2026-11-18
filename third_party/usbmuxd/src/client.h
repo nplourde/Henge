@@ -28,6 +28,11 @@ struct device_info;
 struct mux_client;
 
 int client_read(struct mux_client *client, void *buffer, uint32_t len);
+/* How many bytes the client has written that we have not read yet. A connection
+ * whose device window has shut stops asking the client for data, so from here an
+ * idle client and a blocked one look identical - which is exactly the case that
+ * needs telling apart. */
+int client_pending_input(struct mux_client *client);
 int client_write(struct mux_client *client, void *buffer, uint32_t len);
 int client_set_events(struct mux_client *client, short events);
 void client_close(struct mux_client *client);

@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/un.h>
+#include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 
@@ -117,6 +118,16 @@ int client_read(struct mux_client *client, void *buffer, uint32_t len)
 		return -1;
 	}
 	return recv(client->fd, buffer, len, 0);
+}
+
+int client_pending_input(struct mux_client *client)
+{
+	int n = 0;
+	if(client->state != CLIENT_CONNECTED)
+		return 0;
+	if(ioctl(client->fd, FIONREAD, &n) < 0)
+		return 0;
+	return n > 0 ? n : 0;
 }
 
 /**

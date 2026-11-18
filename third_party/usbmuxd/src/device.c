@@ -146,6 +146,41 @@ struct mux_connection
 	uint32_t mux_sent_total;
 	uint32_t mux_seen_tx_seq, mux_seen_rx_ack;
 	uint64_t mux_flushed_at, mux_stalled_since, mux_stalled_logged_at;
+
+	/* mBoot: the one thing this stack is missing - a way to reopen a window the
+	 * device has shut.
+	 *
+	 * Why: run 197 (2026-11-17) sent 425 MB of ASR payload into the guest and then
+	 * froze for one hour fifty minutes. The numbers at the freeze were exactly:
+	 * outstanding_unacked = 98048, peer_window = 98048, so sendable = 0. This stack
+	 * only reads from the client when sendable > 0 (update_connection clears the
+	 * client's POLLIN interest otherwise), and the device only speaks when it
+	 * receives something, so neither side had a reason to move again - while
+	 * underneath, the guest went on writing what it already had to the root volume
+	 * for hours: its writes run from offset 4.13 GiB to 4.83 GiB across the whole
+	 * rest of the log. A shut window here is permanent unless somebody asks. Real
+	 * TCP asks; that is the persist zero-window probe. This stack has nothing of
+	 * the kind, so ASR's send loop retried the same 131092-byte chunk ten times at
+	 * 600 s each and the attempt died with "Sent 0 of 131092 bytes".
+	 *
+	 * Two ways to ask, in order of risk:
+	 *   1. a bare ACK (len=0). It costs no sequence space and injects no byte, and
+	 *      this protocol answers every segment it receives with an ACK - we do, and
+	 *      the device plainly does (5733 ACK-only segments in run 197) - so the
+	 *      reply carries the device's current window. If the window has opened, we
+	 *      resume. MBOOT_MUX_KEEPALIVE_MS sets how often to ask, 5000 by default.
+	 *   2. a persist probe carrying one byte of real payload, at tx_seq. The device
+	 *      takes it and its ACK is the window update. Kept behind
+	 *      MBOOT_MUX_PROBE_BYTES=1 because if the device silently drops data beyond
+	 *      its announced window we would be one byte short in the stream, and ASR's
+	 *      per-chunk SHA-1 would then fail for a reason that has nothing to do with
+	 *      the image. Off until the bare ACK is shown not to work.
+	 */
+	uint64_t mux_shut_since;
+	int mux_keepalives;
+	uint32_t mux_probe_seq;
+	unsigned char mux_probe_byte;
+	int mux_probe_pending, mux_probes;
 };
 
 struct mux_device
@@ -245,6 +280,12 @@ static void mux_dump_capture(struct mux_connection *conn, int to_device, uint32_
 		conn->mux_flushed_at = mstime64();
 }
 
+/* Forward: the three senders, so a stall can be answered from earlier in the
+ * file (device_ask_for_window sits with the rest of the stall machinery). */
+static int send_tcp_at(struct mux_connection *conn, uint8_t flags, uint32_t seq, const unsigned char *data, int length);
+static int send_tcp_ack(struct mux_connection *conn);
+static void connection_teardown(struct mux_connection *conn);
+
 /* One line for a connection that has stopped moving, so the reason is in the log
  * rather than reconstructed from 35000 packet lines afterwards. */
 static void mux_report_stall(struct mux_connection *conn, uint64_t now)
@@ -271,11 +312,113 @@ static void mux_report_stall(struct mux_connection *conn, uint64_t now)
 		return;
 	conn->mux_stalled_logged_at = now;
 	usbmuxd_log(LL_INFO, "mux stall: connection %u->%u of device %d has not moved for %us: sendable=%u "
-			"outstanding_unacked=%u peer_window=%u tx_seq=%u rx_ack=%u "
+			"outstanding_unacked=%u peer_window=%u tx_seq=%u rx_ack=%u client_wants_to_send=%d "
 			"(this stack never retransmits: a segment the device did not take is a hole nothing closes)",
 			conn->sport, conn->dport, conn->dev->id, (unsigned)(now - conn->mux_stalled_since) / 1000,
 			conn->sendable, outstanding,
-			conn->rx_win, conn->tx_seq, conn->rx_ack);
+			conn->rx_win, conn->tx_seq, conn->rx_ack,
+			client_pending_input(conn->client));
+}
+
+/* How often to ask a device that stopped taking bytes. Safe by default: the bare
+ * ACK goes out every 5 s once a connection has a shut window with data behind
+ * it, and the byte probe is off unless asked for by name. */
+static uint64_t mux_keepalive_ms(void)
+{
+	const char *s = getenv("MBOOT_MUX_KEEPALIVE_MS");
+	if(s && *s) return (uint64_t)strtoull(s, NULL, 10);
+	return 5000;
+}
+
+static int mux_probe_bytes_enabled(void)
+{
+	const char *s = getenv("MBOOT_MUX_PROBE_BYTES");
+	return s && *s && strcmp(s, "0");
+}
+
+/**
+ * Ask a device that has shut its window and is saying nothing.
+ *
+ * Called on a clock from device_check_timeouts(), the only place in this loop
+ * that runs for a connection whose peer went quiet. The condition for acting is
+ * precise: the device owes us bytes (outstanding > 0, so it is not an idle
+ * connection) and its announced window covers none of them (sendable == 0).
+ */
+static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
+{
+	uint32_t outstanding = conn->tx_seq - conn->rx_ack;
+
+	if(conn->state != CONN_CONNECTED || outstanding == 0 || conn->sendable > 0) {
+		conn->mux_shut_since = 0;
+		return;
+	}
+	if(!conn->mux_shut_since) {
+		conn->mux_shut_since = now;
+		return;
+	}
+
+	uint64_t ms = mux_keepalive_ms();
+	if(ms == 0 || now - conn->mux_shut_since < ms)
+		return;
+	unsigned shut_for = (unsigned)(now - conn->mux_shut_since) / 1000;
+	conn->mux_shut_since = now;
+	conn->mux_keepalives++;
+
+	/* Has the client actually got something for the device? If not, this is a
+	 * connection we are done with and there is no flow to reopen. */
+	int pending = client_pending_input(conn->client);
+
+	usbmuxd_log(LL_INFO, "mux window: connection %u->%u of device %d has been shut for %us "
+			"(peer_window=%u outstanding_unacked=%u sendable=%u client_wants_to_send=%d); "
+			"asking for a window update with a bare ACK (ask #%d)",
+			conn->sport, conn->dport, conn->dev->id, shut_for,
+			conn->rx_win, outstanding, conn->sendable, pending,
+			conn->mux_keepalives);
+
+	if(send_tcp_ack(conn) < 0)
+		return;
+
+	/* The byte probe, if the bare ACKs have not helped and it was turned on. One
+	 * byte outstanding at a time: until the device ACKs past it the same byte is
+	 * resent at the same sequence number rather than consuming more of the stream,
+	 * so a probe the device dropped costs nothing but a delay. */
+	if(!mux_probe_bytes_enabled() || pending <= 0)
+		return;
+	if(conn->mux_keepalives < 3 && !conn->mux_probe_pending)
+		return;
+
+	unsigned char *p;
+	int res;
+	if(conn->mux_probe_pending) {
+		p = &conn->mux_probe_byte;
+		res = send_tcp_at(conn, TH_ACK, conn->mux_probe_seq, p, 1);
+		usbmuxd_log(LL_INFO, "mux probe: resending the byte at seq=%u of connection %u->%u (%u)",
+				conn->mux_probe_seq, conn->sport, conn->dport, *p);
+	} else {
+		int n = client_read(conn->client, conn->ob_buf, 1);
+		if(n <= 0) {
+			if(n < 0)
+				connection_teardown(conn);
+			return;
+		}
+		conn->mux_probe_seq = conn->tx_seq;
+		conn->mux_probe_byte = conn->ob_buf[0];
+		conn->mux_probe_pending = 1;
+		conn->tx_seq += 1;
+		p = &conn->mux_probe_byte;
+		res = send_tcp_at(conn, TH_ACK, conn->mux_probe_seq, p, 1);
+		conn->mux_probes++;
+		usbmuxd_log(LL_INFO, "mux probe: one byte at seq=%u of connection %u->%u (%u), sent past "
+			"the device's announced window (%u)",
+			conn->mux_probe_seq, conn->sport, conn->dport, *p, conn->rx_win);
+	}
+	if(res < 0) {
+		usbmuxd_log(LL_ERROR, "mux probe: could not send on connection %u->%u",
+			conn->sport, conn->dport);
+		connection_teardown(conn);
+		return;
+	}
+	mux_dump_capture(conn, 1, conn->mux_probe_seq, p, 1);
 }
 
 
@@ -422,20 +565,20 @@ static int send_anon_rst(struct mux_device *dev, uint16_t sport, uint16_t dport,
 	return res;
 }
 
-static int send_tcp(struct mux_connection *conn, uint8_t flags, const unsigned char *data, int length)
+static int send_tcp_at(struct mux_connection *conn, uint8_t flags, uint32_t seq, const unsigned char *data, int length)
 {
 	struct tcphdr th;
 	memset(&th, 0, sizeof(th));
 	th.th_sport = htons(conn->sport);
 	th.th_dport = htons(conn->dport);
-	th.th_seq = htonl(conn->tx_seq);
+	th.th_seq = htonl(seq);
 	th.th_ack = htonl(conn->tx_ack);
 	th.th_flags = flags;
 	th.th_off = sizeof(th) / 4;
 	th.th_win = htons(conn->tx_win >> 8);
 
 	usbmuxd_log(LL_DEBUG, "[OUT] dev=%d sport=%d dport=%d seq=%d ack=%d flags=0x%x window=%d[%d] len=%d",
-		conn->dev->id, conn->sport, conn->dport, conn->tx_seq, conn->tx_ack, flags, conn->tx_win, conn->tx_win >> 8, length);
+		conn->dev->id, conn->sport, conn->dport, seq, conn->tx_ack, flags, conn->tx_win, conn->tx_win >> 8, length);
 
 	int res = send_packet(conn->dev, MUX_PROTO_TCP, &th, data, length);
 	if(res >= 0) {
@@ -444,6 +587,11 @@ static int send_tcp(struct mux_connection *conn, uint8_t flags, const unsigned c
 		conn->flags &= ~CONN_ACK_PENDING;
 	}
 	return res;
+}
+
+static int send_tcp(struct mux_connection *conn, uint8_t flags, const unsigned char *data, int length)
+{
+	return send_tcp_at(conn, flags, conn->tx_seq, data, length);
 }
 
 static void connection_teardown(struct mux_connection *conn)
@@ -830,6 +978,14 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 	conn->rx_ack = ntohl(th->th_ack);
 	conn->rx_win = ntohs(th->th_win) << 8;
 
+	/* A probe the device has taken is no longer a probe: note it, so the next ask
+	 * puts a new byte in play instead of resending one it already has. */
+	if(conn->mux_probe_pending && conn->rx_ack > conn->mux_probe_seq) {
+		usbmuxd_log(LL_INFO, "mux probe: device %d took the probe byte at seq=%u of connection %u->%u; "
+			"its window is now %u", conn->dev->id, conn->mux_probe_seq, conn->sport, conn->dport, conn->rx_win);
+		conn->mux_probe_pending = 0;
+	}
+
 	if(th->th_flags & TH_RST) {
 		char *buf = malloc(payload_length+1);
 		memcpy(buf, payload, payload_length);
@@ -1181,6 +1337,7 @@ void device_check_timeouts(void)
 				 * whatever the client library's own timeout happens to be. */
 				if(conn->state == CONN_CONNECTED) {
 					mux_report_stall(conn, ct);
+					device_ask_for_window(conn, ct);
 					if(conn->mux_dump_to && conn->mux_ring_len && (ct - conn->mux_flushed_at) > 5000)
 						mux_dump_flush(conn);
 				}
