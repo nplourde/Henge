@@ -243,6 +243,7 @@ struct mux_connection
 	uint64_t mux_repaired_at;	/* when the last retransmission went out */
 	int mux_repairs;		/* retransmissions sent on this connection */
 	uint32_t mux_refused;		/* resends skipped because there is no hole (rtx_holes) */
+	uint32_t over_room;		/* bytes past the announced window handed out on a silent, shut connection */
 	uint64_t mux_refused_logged_at;
 	uint32_t rx_win_max;		/* largest window this device announced here */
 	uint32_t rx_announced;		/* the window as last changed: the room that is ours to spend */
@@ -259,6 +260,10 @@ struct mux_device
 	uint16_t next_sport;
 	unsigned char *pktbuf;
 	uint32_t pktlen;
+
+	/* mBoot: the state of the liveness connect probe below (mux_liveness_probe). */
+	uint64_t liveness_at, liveness_probe_at;
+	uint16_t liveness_port;
 	void *preflight_cb_data;
 	int version;
 	uint16_t rx_seq;
@@ -464,6 +469,7 @@ static void mux_pkt_capture(struct mux_device *dev, int to_device, uint32_t prot
  * file (device_ask_for_window sits with the rest of the stall machinery). */
 static int send_tcp_at(struct mux_connection *conn, uint8_t flags, uint32_t seq, const unsigned char *data, int length);
 static int send_tcp_ack(struct mux_connection *conn);
+static void update_connection(struct mux_connection *conn);
 
 /* How much of a connection's unacknowledged output to hold for retransmission.
  * Two megabytes against a peer window of at most 131072: the ring is never the
@@ -755,6 +761,11 @@ static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
 	if(conn->mux_probe_pending) {
 		p = &conn->mux_probe_byte;
 		res = send_tcp_at(conn, TH_ACK, conn->mux_probe_seq, p, 1);
+		/* The ask count is what MBOOT_MUX_BREAK_WINDOW paces itself on, and the byte
+		 * of run 223's evidence is that this counter only moved on the *first* probe:
+		 * 272 probe bytes went, the counter stayed at 1, and no overshoot was ever
+		 * granted. Every unanswered ask counts, not every distinct probe. */
+		conn->mux_probes++;
 		usbmuxd_log(LL_INFO, "mux probe: resending the byte at seq=%u of connection %u->%u (%u)",
 				conn->mux_probe_seq, conn->sport, conn->dport, *p);
 	} else {
@@ -782,6 +793,7 @@ static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
 		return;
 	}
 	mux_dump_capture(conn, 1, conn->mux_probe_seq, p, 1);
+	update_connection(conn);
 }
 
 /**
@@ -1240,6 +1252,120 @@ int device_start_connect(int device_id, uint16_t dport, struct mux_client *clien
 	return 0;
 }
 
+/* mBoot: which port a liveness probe opens.
+ *
+ * 62078 is the restore daemon, which is the service this attempt keeps using and the one
+ * whose connection stops moving; the point of the probe is to ask the same listener from
+ * a second socket whether the trouble is that listener or the socket that stopped.
+ * MBOOT_MUX_LIVENESS_PORT overrides it (12346 for ASR, for instance). */
+static uint16_t mux_liveness_port(void)
+{
+	const char *s = getenv("MBOOT_MUX_LIVENESS_PORT");
+	return (s && atoi(s) > 0) ? (uint16_t)atoi(s) : 62078;
+}
+
+/* mBoot: open a second connection to the same device port while the first one is shut.
+ *
+ * Why: the fork that runs 217 through 226 leave open. Run 219 showed the guest answering
+ * a control transfer on endpoint 0 for 210 seconds of silence on every connection, which
+ * rules the USB link out but says nothing about its TCP stack: an endpoint 0 answer needs
+ * no TCP at all. Run 221 showed the device's own reset naming as its expectation exactly
+ * the next byte this host had sent, so the bytes arrived and were consumed. Run 226 sent
+ * 4.08 GB on the ASR connection without one stall line and let that connection close
+ * normally, and eleven minutes later the restore daemon's connection stopped in the old
+ * shape - one window outstanding, one overshoot granted, then silence in both directions.
+ * So a connection of this guest can carry four gigabytes and a connection of this guest
+ * can die at sixty-four kilobytes, and nothing seen so far distinguishes them.
+ *
+ * A new connection does. If a fresh SYN to the same port is answered with SYN+ACK while
+ * the old socket sits shut, then the TCP stack, the mux layer and that listener are all
+ * running and the stopped socket is stopped in whatever thread owns it - blocked on a
+ * service call or a write of its own, not on the link. If nothing answers, the TCP path
+ * itself is gone and every byte-level experiment on the stalled socket is wasted effort.
+ * MBOOT_MUX_LIVENESS_CONNECT=1 turns this on (off by default: it opens a socket on the
+ * guest, which is not a thing to do casually), MBOOT_MUX_LIVENESS_PORT says which port
+ * (62078, the restore daemon, by default). */
+static void mux_liveness_probe(struct mux_device *dev, uint64_t ct)
+{
+	static int enabled = -1;
+	struct mux_connection *probe = NULL;
+	int stalled = 0;
+	uint16_t stuck_port = 0, stuck_for = 0;
+
+	if(enabled < 0) {
+		const char *s = getenv("MBOOT_MUX_LIVENESS_CONNECT");
+		enabled = (s && strcmp(s, "0") != 0);
+	}
+	if(!enabled || dev->state != MUXDEV_ACTIVE)
+		return;
+
+	/* One probe in flight. Its answer is the whole point, so retire it slowly enough to
+	 * see what the device does with it. */
+	if(dev->liveness_probe_at) {
+		FOREACH(struct mux_connection *conn, &dev->connections) {
+			if(!conn->client && conn->dport == dev->liveness_port)
+				probe = conn;
+		} ENDFOREACH
+		if(!probe) {
+			dev->liveness_probe_at = 0;
+			return;
+		}
+		if(probe->state == CONN_REFUSED || probe->state == CONN_DEAD) {
+			usbmuxd_log(LL_INFO, "mux liveness: device %d refused a new connection to port %u "
+					"while another connection is shut: the listener itself is gone", dev->id,
+					(unsigned)dev->liveness_port);
+			connection_teardown(probe);
+			dev->liveness_probe_at = 0;
+			return;
+		}
+		if(probe->state == CONN_CONNECTED) {
+			usbmuxd_log(LL_INFO, "mux liveness: device %d answered the SYN for port %u with "
+					"SYN+ACK and acknowledged it: its TCP stack, its mux layer and that "
+					"listener are all alive, so the connection that stopped is stopped in "
+					"whatever owns it and not in the link", dev->id,
+					(unsigned)dev->liveness_port);
+			connection_teardown(probe);
+			dev->liveness_probe_at = 0;
+			return;
+		}
+		if(ct - dev->liveness_probe_at > 15000) {
+			usbmuxd_log(LL_INFO, "mux liveness: device %d did not answer the SYN for port %u "
+					"in 15s: while one connection is shut nothing on the device will take "
+					"another", dev->id, (unsigned)dev->liveness_port);
+			connection_teardown(probe);
+			dev->liveness_probe_at = 0;
+			return;
+		}
+		return;
+	}
+
+	FOREACH(struct mux_connection *conn, &dev->connections) {
+		if(conn->client && conn->state == CONN_CONNECTED && conn->mux_stalled_since &&
+				(ct - conn->mux_stalled_since) >= 15000) {
+			stalled = 1;
+			stuck_port = conn->dport;
+			stuck_for = (uint16_t)((ct - conn->mux_stalled_since) / 1000);
+		}
+	} ENDFOREACH
+	if(!stalled)
+		return;
+	if(dev->liveness_at && ct - dev->liveness_at < 30000)
+		return;
+
+	dev->liveness_at = ct;
+	dev->liveness_port = mux_liveness_port();
+	dev->liveness_probe_at = ct;
+	usbmuxd_log(LL_INFO, "mux liveness: port %u of device %d has not moved for %us, so open a "
+			"second connection to port %u of the same device and ask whether its TCP stack "
+			"will take a new socket at all", (unsigned)stuck_port, dev->id,
+			(unsigned)stuck_for, (unsigned)dev->liveness_port);
+	if(device_start_connect(dev->id, dev->liveness_port, NULL) != 0) {
+		usbmuxd_log(LL_INFO, "mux liveness: could not send the SYN for port %u of device %d",
+				(unsigned)dev->liveness_port, dev->id);
+		dev->liveness_probe_at = 0;
+	}
+}
+
 /**
  * Examine the state of a connection's buffers and
  * update all connection flags and masks accordingly.
@@ -1247,10 +1373,64 @@ int device_start_connect(int device_id, uint16_t dport, struct mux_client *clien
  *
  * @param conn The connection to update.
  */
+/* mBoot: how much of the device's announced window to allow on the wire at once.
+ * MBOOT_MUX_WINDOW_CAP=N clamps the window we spend against to N bytes, which keeps
+ * that many bytes of the device's receive pool permanently empty. Runs 215 through 220
+ * all end the same way, at wildly different amounts of payload: the device's window
+ * closes to exactly the amount we have outstanding, its block traffic stops in the same
+ * millisecond, and it never speaks on any connection again - while still answering a
+ * control transfer on endpoint 0 (run 219, 210 seconds into the silence). Resending at
+ * the number it last acknowledged changes nothing whether the resend is 6 MB (run 217)
+ * or 4 KiB (run 220), so its receive path is not merely confused about where the stream
+ * stands: it has stopped taking segments at all. What a fixed-pool stack does when its
+ * pool fills with data its consumer has not taken is drop further segments without
+ * acknowledgement, and it advertises a window that never shrinks, so neither end can
+ * tell. This cap is the one experiment that does not need to know which end is at
+ * fault: it keeps the pool from ever filling, and if the freeze moves or goes away then
+ * the pool filling was the trigger. */
+static uint32_t mux_window_cap(void)
+{
+	static int cached = -1;
+	if(cached < 0) {
+		const char *s = getenv("MBOOT_MUX_WINDOW_CAP");
+		cached = (s && atoi(s) > 0) ? atoi(s) : 0;
+	}
+	return (uint32_t)cached;
+}
+
+/* mBoot: run 221 caught this peer consuming far ahead of its acknowledgements. The
+ * connection had stopped with our seq at 36338 and the device's acknowledgement still at
+ * 3570 - 32768 bytes behind - and the device's own reset reason named the number it was
+ * waiting for: `handleMuxTCPInput th.th_seq = 32242, expected 36338`, which is exactly
+ * our next byte. It had taken everything we ever sent and its acknowledgement was one
+ * window behind that. So `tx_seq - rx_ack` is not a measure of what this peer has left
+ * in its buffer; it is a measure of how little it has bothered to report, and charging
+ * the announced window against it closes a window the device never closed. That is the
+ * shape of the freeze in runs 215, 216, 217 and 219: outstanding_unacked equal to
+ * peer_window, sendable=0, the pump stopped by our own arithmetic, the device asking for
+ * the very byte we are refusing to send (run 219's liveness probe found it alive and
+ * servicing endpoint 0 for 210 seconds afterwards, so it is not wedged).
+ *
+ * MBOOT_MUX_BREAK_WINDOW=1 feeds it anyway. Once a shut connection has gone unanswered
+ * through three persist probes, hand out room past the announced window - one segment
+ * per unanswered ask, capped at one announced window of overshoot - and reset the grant
+ * when the device credits the probe, which is its way of saying the pool has room. The
+ * overshoot is bounded, it only ever engages on a connection that has stopped, and it
+ * never sends a byte below the peer's expectation, which is the one thing this peer has
+ * ever reset a connection for. */
+static int mux_break_window(void)
+{
+	static int cached = -1;
+	if(cached < 0) {
+		const char *s = getenv("MBOOT_MUX_BREAK_WINDOW");
+		cached = (s && !strcmp(s, "0")) ? 0 : (s ? 1 : 0);
+	}
+	return cached;
+}
+
 static void update_connection(struct mux_connection *conn)
 {
 	uint32_t sent = conn->tx_seq - conn->rx_ack;
-
 	/* mBoot: how much of the device's window is ours to use.
 	 *
 	 * The arithmetic above charges the device for every byte we have put on the wire
@@ -1341,7 +1521,23 @@ static void update_connection(struct mux_connection *conn)
 		uint32_t announced = conn->rx_announced;
 		conn->sendable = (announced > conn->tx_spent) ? announced - conn->tx_spent : 0;
 	} else {
-		conn->sendable = (conn->rx_win > sent) ? conn->rx_win - sent : 0;
+		uint32_t win = conn->rx_win;
+		uint32_t cap = mux_window_cap();
+		if(cap && win > cap)
+			win = cap;
+		if(mux_break_window() && conn->mux_probe_pending && conn->mux_probes >= 3) {
+			uint32_t over = (uint32_t)conn->mux_probes * conn->max_payload;
+			if(over > conn->rx_win)
+				over = conn->rx_win;
+			if(over > conn->over_room) {
+				conn->over_room = over;
+				usbmuxd_log(LL_INFO, "mux overshoot: granting %u bytes past the announced window of "
+					"connection %u->%u; our seq=%u and the device's acknowledgement is %u behind it",
+					over, conn->sport, conn->dport, conn->tx_seq, conn->tx_seq - conn->rx_ack);
+			}
+			win += conn->over_room;
+		}
+		conn->sendable = (win > sent) ? win - sent : 0;
 	}
 
 	if(conn->sendable > conn->ob_capacity)
@@ -1365,7 +1561,8 @@ static void update_connection(struct mux_connection *conn)
 		conn->flags &= ~CONN_ACK_PENDING;
 
 	usbmuxd_log(LL_SPEW, "update_connection: sendable %d, events %d, flags %d", conn->sendable, conn->events, conn->flags);
-	client_set_events(conn->client, conn->events);
+	if(conn->client)
+		client_set_events(conn->client, conn->events);
 }
 
 static int send_tcp_ack(struct mux_connection *conn)
@@ -1658,6 +1855,12 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 		usbmuxd_log(LL_INFO, "mux probe: device %d took the probe byte at seq=%u of connection %u->%u; "
 			"its window is now %u", conn->dev->id, conn->mux_probe_seq, conn->sport, conn->dport, conn->rx_win);
 		conn->mux_probe_pending = 0;
+		conn->mux_probes = 0;
+		if(conn->over_room) {
+			usbmuxd_log(LL_INFO, "mux overshoot: connection %u->%u credited the probe, the room handed "
+				"out past its window (%u bytes) goes back to zero", conn->sport, conn->dport, conn->over_room);
+			conn->over_room = 0;
+		}
 	}
 
 	if(th->th_flags & TH_RST) {
@@ -1699,10 +1902,18 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 				return;
 			}
 			conn->state = CONN_CONNECTED;
-			usbmuxd_log(LL_INFO, "Client connected to device %d (%d->%d)", dev->id, sport, dport);
-			if(client_notify_connect(conn->client, RESULT_OK) < 0) {
-				conn->client = NULL;
-				connection_teardown(conn);
+			if(!conn->client) {
+				/* A liveness probe (mux_liveness_probe) has no client and nothing to
+				 * hand the answer to; the probe's own sweep reports and retires it. */
+				usbmuxd_log(LL_INFO, "mux liveness: SYN+ACK from device %d port %u "
+						"(their seq=%u window=%u) on probe connection %u->%u",
+						dev->id, dport, th->th_seq, ntohs(th->th_win), sport, dport);
+			} else {
+				usbmuxd_log(LL_INFO, "Client connected to device %d (%d->%d)", dev->id, sport, dport);
+				if(client_notify_connect(conn->client, RESULT_OK) < 0) {
+					conn->client = NULL;
+					connection_teardown(conn);
+				}
 			}
 			update_connection(conn);
 		}
@@ -2038,7 +2249,7 @@ void device_check_timeouts(void)
 				 * say so on its own: nothing else in this loop runs for a connection
 				 * whose peer went quiet, and without it the first sign of a freeze is
 				 * whatever the client library's own timeout happens to be. */
-				if(conn->state == CONN_CONNECTED) {
+				if(conn->state == CONN_CONNECTED && conn->client) {
 					mux_report_stall(conn, ct);
 					/* Repair first: if the device owes us ACKs, hand it back the bytes
 					 * it is missing (which is also the only ask TCP answers). With
@@ -2049,6 +2260,7 @@ void device_check_timeouts(void)
 						mux_dump_flush(conn);
 				}
 			} ENDFOREACH
+			mux_liveness_probe(dev, ct);
 		}
 	} ENDFOREACH
 	mutex_unlock(&device_list_mutex);
