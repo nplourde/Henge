@@ -320,9 +320,18 @@ static void mux_report_stall(struct mux_connection *conn, uint64_t now)
 			client_pending_input(conn->client));
 }
 
-/* How often to ask a device that stopped taking bytes. Safe by default: the bare
- * ACK goes out every 5 s once a connection has a shut window with data behind
- * it, and the byte probe is off unless asked for by name. */
+/* How often to ask a device that stopped taking bytes: every 5 s by default.
+ *
+ * Run 201 settled which of the two asks actually does something. The ASR payload
+ * connection froze with peer_window=33024 and outstanding_unacked=33024 - the
+ * device's announced window covering exactly what was owed - and 273 bare ACKs
+ * over 22 minutes drew no reply whatsoever: not one packet on any connection of
+ * the device, on the endpoint where its ACKs arrive. A bare ACK asks nothing of
+ * the peer, because TCP does not acknowledge an acknowledgement, so asking that
+ * way is indistinguishable from not asking. What does make a quiet peer answer
+ * is a byte of real payload at the sequence number it is waiting for, which is
+ * the persist probe real TCP uses for exactly this state. So the probe is the
+ * default here and MBOOT_MUX_PROBE_BYTES=0 turns it off. */
 static uint64_t mux_keepalive_ms(void)
 {
 	const char *s = getenv("MBOOT_MUX_KEEPALIVE_MS");
@@ -333,7 +342,8 @@ static uint64_t mux_keepalive_ms(void)
 static int mux_probe_bytes_enabled(void)
 {
 	const char *s = getenv("MBOOT_MUX_PROBE_BYTES");
-	return s && *s && strcmp(s, "0");
+	if(s && *s) return strcmp(s, "0") != 0;
+	return 1;
 }
 
 /**

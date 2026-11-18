@@ -399,6 +399,13 @@ int asr_handle_oob_data_request(asr_client_t asr, plist_t packet, ipsw_file_hand
 		return -1;
 	}
 
+	/* What asr wants before it will take a payload, spelled out: it is the
+	 * image's own trailer, and on a compressed entry inside the archive it is a
+	 * seek that the reading side cannot answer without inflating it first. */
+	logger(LL_INFO, "ASR asks for the filesystem trailer: offset %" PRIu64 " (0x%" PRIx64 ") length %" PRIu64 " of a declared %" PRIu64 " bytes (%" PRIi64 " from the end)\n",
+	       oob_offset, oob_offset, oob_length, (uint64_t) ipsw_file_size(file),
+	       (int64_t) ipsw_file_size(file) - (int64_t) (oob_offset + oob_length));
+
 	if (ipsw_file_seek(file, oob_offset, SEEK_SET) < 0) {
 		logger(LL_ERROR, "Unable to seek to OOB offset 0x%" PRIx64 "\n", oob_offset);
 		free(oob_data);
