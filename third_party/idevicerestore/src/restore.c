@@ -175,6 +175,81 @@ static int restore_finished = 0;
 
 static int restore_device_connected = 0;
 
+/* The restore ramdisk's own log, if it will talk to us.
+ *
+ * No run of ours has ever put a byte of XNU console on the vuart: the serial
+ * log stops at iBootStage2, and everything the guest actually thought during
+ * a restore has only been readable afterwards, out of guest RAM, with
+ * scripts/guestlog.py.  But `restored` has a log client, and the guest's own
+ * checkpoint log shows the step that starts it running *before* the restore
+ * socket exists, with the socket named in the log right next to it:
+ *
+ *      sock   3: listening on [::]:5000     <- listen_for_log_client
+ *      sock   4: listening on [::]:62078    <- the restore control port
+ *      sock  13: listening on [::]:12346    <- the ASR payload port
+ *
+ * So port 5000 is open from before our session begins.  Tap it and the guest
+ * narrates its own restore as it happens: the ramrod command lines, the ASR
+ * child's "ASR RESTORE PROGRESS: 68%", and - which is the whole point - which
+ * of those lines stop when the transfer stops.  Opt in by pointing
+ * MBOOT_RESTORE_LOG_TAP at a file; an absolute path, because the child runs
+ * with logs/child-work as its cwd.
+ *
+ * The connect is retried because nothing here is synchronised with the guest
+ * reaching restore mode, and a tap that cannot connect must never fail the
+ * restore it is watching.
+ */
+static int guest_log_tap_started = 0;
+
+static void *guest_log_tap_thread(void *arg)
+{
+	struct idevicerestore_client_t *client = (struct idevicerestore_client_t *)arg;
+	const char *path = getenv("MBOOT_RESTORE_LOG_TAP");
+	idevice_connection_t connection = NULL;
+	FILE *f = NULL;
+	int attempt;
+
+	for (attempt = 0; attempt < 120 && connection == NULL; attempt++) {
+		if (client->restore && client->restore->device) {
+			if (idevice_connect(client->restore->device, 5000, &connection) != IDEVICE_E_SUCCESS) {
+				connection = NULL;
+			}
+		}
+		if (connection == NULL) {
+			sleep(2);
+		}
+	}
+	if (connection == NULL) {
+		logger(LL_INFO, "guest log tap: port 5000 never answered, giving up\n");
+		fflush(stdout);
+		return NULL;
+	}
+
+	f = fopen(path, "ab");
+	if (f == NULL) {
+		logger(LL_INFO, "guest log tap: connected, but cannot write %s\n", path);
+		fflush(stdout);
+		idevice_disconnect(connection);
+		return NULL;
+	}
+	logger(LL_INFO, "guest log tap: streaming the ramdisk's log to %s\n", path);
+	fflush(stdout);
+
+	for (;;) {
+		char buf[4096];
+		uint32_t nread = 0;
+		if (idevice_connection_receive(connection, buf, sizeof(buf), &nread) != IDEVICE_E_SUCCESS || nread == 0) {
+			break;
+		}
+		fwrite(buf, 1, nread, f);
+		fflush(f);
+	}
+
+	fclose(f);
+	idevice_disconnect(connection);
+	return NULL;
+}
+
 int restore_client_new(struct idevicerestore_client_t* client)
 {
 	struct restore_client_t* restore = (struct restore_client_t*) malloc(sizeof(struct restore_client_t));
@@ -189,6 +264,15 @@ int restore_client_new(struct idevicerestore_client_t* client)
 	}
 
 	client->restore = restore;
+
+	if (getenv("MBOOT_RESTORE_LOG_TAP") != NULL && guest_log_tap_started == 0) {
+		THREAD_T t = THREAD_T_NULL;
+		if (thread_new(&t, guest_log_tap_thread, client) == 0) {
+			thread_detach(t);
+			guest_log_tap_started = 1;
+		}
+	}
+
 	return 0;
 }
 
