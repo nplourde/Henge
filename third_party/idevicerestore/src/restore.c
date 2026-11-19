@@ -64,6 +64,49 @@ static int env_on(const char *name)
 	return v && *v && strcmp(v, "0") && strcmp(v, "false");
 }
 
+/* mBoot: how long one FileData write is allowed to wait for the guest to take it.
+ *
+ * That write goes to the bridge's mux over a unix socket, and the mux stops
+ * reading it the moment the device's window closes. At 7 MB/s the socket buffer
+ * is full again in tens of milliseconds, and then the write fails - not because
+ * the device went away, but because the client libraries the probe links come
+ * from the distro: the distro's libimobiledevice-glue waits 10 s for the socket
+ * to become writable, and libusbmuxd turns a write that did not fit into
+ * -EAGAIN. So the restore ends 10 s into a pause of the device's choosing. Runs
+ * 226 and 231 both ended exactly 10.0 s after the device's last packet - last
+ * IN 15:58:12.850 and failure 15:58:22.857 in 226, 18:01:11.626 and
+ * 18:01:21.636 in 231 - and the device stayed silent for minutes after that on
+ * its own, which means the run was ended by the client's patience rather than
+ * by anything the device did at that moment. (The patched
+ * SEND_TIMEOUT 600000 in third_party/libimobiledevice-glue never reaches this
+ * binary: `ldd build/bridge/mboot-install` shows libimobiledevice, libusbmuxd
+ * and libimobiledevice-glue resolving to /usr/lib64. Only idevicerestore,
+ * usbmuxd, the shim and QEMU are built from our tree.)
+ *
+ * Retrying here is safe in exactly one case, and that is the case that
+ * happens: libusbmuxd reports MUX_ERROR only when the write took none of the
+ * buffer, and a write that got partway through is reported as
+ * RESTORE_E_NOT_ENOUGH_DATA (-4), which is NOT retried below. So a retry can
+ * not put the same bytes on the stream twice.
+ *
+ * MBOOT_SEND_PATIENCE_MS sets the wait; 0 restores the old give-up-at-once. */
+#include <time.h>
+
+static uint64_t monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static uint64_t send_patience_ms(void)
+{
+	const char *v = getenv("MBOOT_SEND_PATIENCE_MS");
+	if (v)
+		return strtoull(v, NULL, 10);
+	return 120000;
+}
+
 #define CREATE_PARTITION_MAP          11
 #define CREATE_FILESYSTEM             12
 #define RESTORE_IMAGE                 13
@@ -4278,7 +4321,38 @@ static int _restore_send_file_data(struct _restore_send_file_data_ctx* rctx, con
 		// Send FileDataDone to mark end of transfer
 		plist_dict_set_item(dict, "FileDataDone", plist_new_bool(1));
 	}
-	restored_error_t restore_error = _restore_service_send(rctx->service, dict, 0);
+	/* mBoot: see the patience comment above. The device's window closes while it
+	 * is busy with the image it is being handed, and that is not an error. */
+	restored_error_t restore_error;
+	uint64_t waited_from = 0, give_up_at = 0;
+	int tries = 0;
+	for (;;) {
+		restore_error = _restore_service_send(rctx->service, dict, 0);
+		if (restore_error != RESTORE_E_MUX_ERROR)
+			break;
+		if (give_up_at == 0) {
+			uint64_t patience = send_patience_ms();
+			if (patience == 0)
+				break;
+			waited_from = monotonic_ms();
+			give_up_at = waited_from + patience;
+		}
+		uint64_t now = monotonic_ms();
+		if (now >= give_up_at) {
+			logger(LL_ERROR, "%s: the device has not taken a byte of this transfer for %llu s; "
+				"giving up. %zu of %zu bytes are through, and the mux is holding the rest "
+				"of the write back while the device's window stays shut\n", __func__,
+				(now - waited_from) / 1000, done, total_size);
+			break;
+		}
+		if ((tries % 4) == 0) {
+			logger(LL_INFO, "%s: retrying a write of %zu bytes for the %d time %llu s into a shut "
+				"device window (%zu of %zu bytes of this image are through)\n", __func__,
+				size, tries + 1, (now - waited_from) / 1000, done, total_size);
+		}
+		tries++;
+		usleep(250000);
+	}
 	if (restore_error != RESTORE_E_SUCCESS) {
 		plist_free(dict);
 		logger(LL_ERROR, "%s: Failed to send data (%d)\n", __func__, restore_error);
