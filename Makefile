@@ -37,7 +37,7 @@ $(B)/net_slirp.o: host/net_slirp.c host/*.h devices/*.h core/*.h | $(B)
 
 RB = $(B)/restore
 RESTORE_PKGS = libplist-2.0 libusbmuxd-2.0 libimobiledevice-1.0 libimobiledevice-glue-1.0 libtatsu-1.0 libzip libcurl
-RESTORE_CFLAGS = -O2 -w -DHAVE_CONFIG_H -Ithird_party/restore_config -Ithird_party -Ithird_party/libusb-1.0 \
+RESTORE_CFLAGS = -O2 -w -DHAVE_CONFIG_H -DHAVE_PPOLL -Ithird_party/restore_config -Ithird_party -Ithird_party/libusb-1.0 \
                  -Ithird_party/libirecovery/include $(shell pkg-config --cflags $(RESTORE_PKGS) 2>/dev/null)
 RESTORE_LIBS = $(shell pkg-config --libs $(RESTORE_PKGS) 2>/dev/null) -lz
 IRECV_SRC = third_party/libirecovery/src/libirecovery.c
