@@ -245,6 +245,10 @@ struct mux_connection
 	uint32_t mux_refused;		/* resends skipped because there is no hole (rtx_holes) */
 	uint32_t over_room;		/* bytes past the announced window handed out on a silent, shut connection */
 	uint64_t mux_refused_logged_at;
+	uint32_t mux_repair_ack;		/* rx_ack as of the last arming or resend: a repair
+					   may only fire on an ACK that has not
+					   moved since we last looked (run 257) */
+	uint64_t mux_progress_logged_at;
 	uint32_t rx_win_max;		/* largest window this device announced here */
 	uint32_t rx_announced;		/* the window as last changed: the room that is ours to spend */
 	uint32_t tx_spent;			/* bytes of payload spent against that announcement */
@@ -858,10 +862,42 @@ static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 		return;
 	if(!conn->mux_repair_at) {
 		conn->mux_repair_at = now + ms;
+		conn->mux_repair_ack = conn->rx_ack;
 		return;
 	}
 	if(now < conn->mux_repair_at)
 		return;
+	/* Run 257: the shape that armed this timer - window shut, a second gone by,
+	 * bytes outstanding - is also the shape of a pipe working perfectly. The
+	 * wire in run 257 says so: twelve ACKs in thirty-six milliseconds, each a
+	 * ninety-kilobyte stride (3371608679, 3371702151, ... 3372415115 at
+	 * 06:45:57.896), the mark of a consumer merely slower than the pump. The
+	 * resend that went out at 06:45:59.300 handed the device 114688 bytes it
+	 * was already chewing through; the device marched its ACK straight through
+	 * them as new stream, its window fell to zero, and ASR died at 120520 of
+	 * 131092 bytes with `failed to invert APFS image`. A full window is not a
+	 * hole: it is only a hole if the ACK has stopped moving, so the timer may
+	 * now fire on the number it was armed at and nowhere else.
+	 * MBOOT_MUX_RTX_FORCE does not bypass this: force still means "the peer is
+	 * stuck and I know where", never "replay a healthy stream at random". A
+	 * one-byte move is excluded because that is what a taken persist probe
+	 * costs, and a device that only ever answers probes is as stuck as it
+	 * looks. */
+	if((int32_t)(conn->rx_ack - conn->mux_repair_ack) > 1) {
+		if(now - conn->mux_progress_logged_at >= 10000) {
+			conn->mux_progress_logged_at = now;
+			usbmuxd_log(LL_INFO, "mux repair: connection %u->%u of device %d has %u bytes "
+				"outstanding and its window is shut, but the device's ACK moved %u bytes "
+				"while the repair timer ran (%u -> %u): nothing is missing, the consumer is "
+				"just slower than the pump, so nothing is being resent.",
+				conn->sport, conn->dport, conn->dev->id, conn->tx_seq - conn->rx_ack,
+				conn->rx_ack - conn->mux_repair_ack, conn->mux_repair_ack, conn->rx_ack);
+			}
+		conn->mux_repair_at = now + ms;
+		conn->mux_repair_ack = conn->rx_ack;
+		conn->mux_repairs = 0;
+		return;
+	}
 
 	conn->mux_repairs++;
 	conn->mux_repaired_at = now;
@@ -948,6 +984,7 @@ static void device_repair_stream(struct mux_connection *conn, uint64_t now)
 		"does not has been missing them, and this is how the hole closes.",
 		conn->sport, conn->dport, conn->dev->id, unacked, resent, from,
 		conn->rx_win, conn->tx_seq, conn->rx_ack, conn->mux_repairs, (unsigned)(next / 1000));
+	conn->mux_repair_ack = conn->rx_ack;
 }
 
 
@@ -1852,6 +1889,7 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 			"%u bytes outstanding, which means it is missing bytes at that number; retransmitting now",
 			conn->dev->id, conn->rx_ack, conn->sport, conn->dport, conn->tx_seq - conn->rx_ack);
 		conn->mux_repair_at = mstime64();
+		conn->mux_repair_ack = conn->rx_ack;
 	}
 
 	/* A probe the device has taken is no longer a probe: note it, so the next ask
