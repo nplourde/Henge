@@ -208,6 +208,9 @@ static void *guest_log_tap_thread(void *arg)
 	idevice_connection_t connection = NULL;
 	FILE *f = NULL;
 	int attempt;
+	int delay = atoi(getenv("MBOOT_RESTORE_LOG_TAP_DELAY") ? getenv("MBOOT_RESTORE_LOG_TAP_DELAY") : "0");
+
+	sleep(delay);
 
 	for (attempt = 0; attempt < 120 && connection == NULL; attempt++) {
 		if (client->restore && client->restore->device) {
@@ -264,15 +267,6 @@ int restore_client_new(struct idevicerestore_client_t* client)
 	}
 
 	client->restore = restore;
-
-	if (getenv("MBOOT_RESTORE_LOG_TAP") != NULL && guest_log_tap_started == 0) {
-		THREAD_T t = THREAD_T_NULL;
-		if (thread_new(&t, guest_log_tap_thread, client) == 0) {
-			thread_detach(t);
-			guest_log_tap_started = 1;
-		}
-	}
-
 	return 0;
 }
 
@@ -4397,6 +4391,24 @@ struct _restore_send_file_data_ctx {
 
 static int _restore_send_file_data(struct _restore_send_file_data_ctx* rctx, const void* data, size_t size, size_t done, size_t total_size)
 {
+	/* mBoot: the tap opens here, not at the start of the session, because run
+	 * 237 is what a second mux connection during the handshake costs: the tap
+	 * connected three seconds after the device entered restore mode and the
+	 * guest answered with an RST whose payload reads "sessionUpcall connection
+	 * closed", after which the session never got as far as BeginCtrl. By the
+	 * first byte of the first image the session and its upcall connection are
+	 * established and an extra connection to the log port is only an extra
+	 * connection. MBOOT_RESTORE_LOG_TAP_DELAY delays the connect that many
+	 * seconds into the payload, which is how the tap's own effect, if it has
+	 * one, stays attributable to the tap.
+	 */
+	if (getenv("MBOOT_RESTORE_LOG_TAP") != NULL && guest_log_tap_started == 0) {
+		THREAD_T t = THREAD_T_NULL;
+		if (thread_new(&t, guest_log_tap_thread, rctx->client) == 0) {
+			thread_detach(t);
+			guest_log_tap_started = 1;
+		}
+	}
 	plist_t dict = plist_new_dict();
 	if (data != NULL) {
 		// Send a chunk of file data
@@ -4750,6 +4762,7 @@ int restore_send_source_boot_object_v4(struct idevicerestore_client_t* client, p
 
 int restore_send_restore_local_policy(struct idevicerestore_client_t* client, plist_t message)
 {
+	logger(LL_INFO, "RecoveryOSLocalPolicy: handling request\n");
 	size_t size = 0;
 	void* data = NULL;
 
@@ -4767,6 +4780,7 @@ int restore_send_restore_local_policy(struct idevicerestore_client_t* client, pl
 
 	int ret = get_recovery_os_local_policy_tss_response(client, build_identity, &client->tss_localpolicy, plist_dict_get_item(message, "Arguments"));
 	if (ret < 0) {
+		logger(LL_ERROR, "RecoveryOSLocalPolicy: TSS request failed\n");
 		logger(LL_ERROR, "Unable to get recovery os local policy tss response\n");
 		return -1;
 	}
@@ -4775,15 +4789,18 @@ int restore_send_restore_local_policy(struct idevicerestore_client_t* client, pl
 	free(component_data);
 	component_data = NULL;
 	if (ret < 0) {
+		logger(LL_ERROR, "RecoveryOSLocalPolicy: personalization failed\n");
 		logger(LL_ERROR, "Unable to get personalized component %s\n", component);
 		return -1;
 	}
+	logger(LL_INFO, "RecoveryOSLocalPolicy: personalized %zu bytes\n", size);
 
 	plist_t dict = plist_new_dict();
 	plist_dict_set_item(dict, "Ap,LocalPolicy", plist_new_data((char*)data, size));
 
 	restore_service_client_t service = _restore_get_service_client_for_data_request(client, message);
 	if (!service) {
+		logger(LL_ERROR, "RecoveryOSLocalPolicy: no data-request service client\n");
 		logger(LL_ERROR, "%s: Unable to connect to service client\n", __func__);
 		return -1;
 	}
@@ -4792,9 +4809,11 @@ int restore_send_restore_local_policy(struct idevicerestore_client_t* client, pl
 	restore_error = _restore_service_send(service, dict, 0);
 	_restore_service_free(service);
 	if (restore_error != RESTORE_E_SUCCESS) {
+		logger(LL_ERROR, "RecoveryOSLocalPolicy: send failed (%d)\n", restore_error);
 		logger(LL_ERROR, "Unable to send component %s data\n", component);
 		return -1;
 	}
+	logger(LL_INFO, "RecoveryOSLocalPolicy: response sent\n");
 
 	plist_free(dict);
 	free(data);
