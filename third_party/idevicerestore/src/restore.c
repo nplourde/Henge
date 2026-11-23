@@ -64,6 +64,82 @@ static int env_on(const char *name)
 	return v && *v && strcmp(v, "0") && strcmp(v, "false");
 }
 
+/* mBoot: print every key the guest put in a CheckpointMsg, not just the five we act on.
+ *
+ * The five we read (CHECKPOINT_ID/NAME/RESULT/COMPLETE plus WARNING/ERROR) are all this
+ * client needs to follow progress, but they are not all ramrod sends. The checkpoint that
+ * decides whether a system LocalPolicy is ever created - 0x68E generate_default_local_policy -
+ * skips on an internal status field that is a heap slot shared by the four steps around it,
+ * so the only external trace of that field is a numeric key in the message the guest already
+ * sends and we throw away. Opt-in because it is one line per checkpoint, and a restore emits
+ * hundreds. */
+static void checkpoint_dump_message(plist_t message)
+{
+	plist_dict_iter iter = NULL;
+	if (!env_on("MBOOT_CHECKPOINT_DUMP")) {
+		return;
+	}
+	logger(LL_VERBOSE, "Checkpoint KEYS:\n");
+	plist_dict_new_iter(message, &iter);
+	if (!iter) {
+		return;
+	}
+	for (;;) {
+		char *key = NULL;
+		plist_t val = NULL;
+		plist_dict_next_item(message, iter, &key, &val);
+		if (!key) {
+			break;
+		}
+		if (!val) {
+			free(key);
+			break;
+		}
+		switch (plist_get_node_type(val)) {
+		case PLIST_STRING: {
+			char *s = NULL;
+			plist_get_string_val(val, &s);
+			logger(LL_VERBOSE, "    %s = '%s'\n", key, s ? s : "");
+			free(s);
+			break;
+		}
+		case PLIST_INT: {
+			/* plist.h defines PLIST_UINT as PLIST_INT, so one case covers both. */
+			int64_t i = 0;
+			plist_get_int_val(val, &i);
+			logger(LL_VERBOSE, "    %s = %" PRId64 "\n", key, i);
+			break;
+		}
+		case PLIST_REAL: {
+			double d = 0;
+			plist_get_real_val(val, &d);
+			logger(LL_VERBOSE, "    %s = %g\n", key, d);
+			break;
+		}
+		case PLIST_BOOLEAN: {
+			uint8_t b = 0;
+			plist_get_bool_val(val, &b);
+			logger(LL_VERBOSE, "    %s = %d\n", key, (int)b);
+			break;
+		}
+		case PLIST_KEY: {
+			char *k = NULL;
+			plist_get_key_val(val, &k);
+			logger(LL_VERBOSE, "    %s = key '%s'\n", key, k ? k : "");
+			free(k);
+			break;
+		}
+		default:
+			logger(LL_VERBOSE, "    %s = <type %d>\n", key, (int)plist_get_node_type(val));
+			break;
+		}
+		free(key);
+	}
+	/* The system libplist this links against has no plist_dict_free_iter(); its own
+	 * header says the iterator "should be freed with the standard free function". */
+	free(iter);
+}
+
 /* mBoot: how long one FileData write is allowed to wait for the guest to take it.
  *
  * That write goes to the bridge's mux over a unix socket, and the mux stops
@@ -6246,6 +6322,7 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 			} else {
 				logger(LL_VERBOSE, "Checkpoint started   id: 0x%" PRIX64 " (%s)\n", ckpt_id, ckpt_name);
 			}
+			checkpoint_dump_message(message);
 			node = plist_dict_get_item(message, "CHECKPOINT_WARNING");
 			if (node) {
 				logger(LL_VERBOSE, "Checkpoint WARNING id: 0x%" PRIX64 " result=%" PRIi64 ": %s\n", ckpt_id, ckpt_res, plist_get_string_ptr(node, NULL));
