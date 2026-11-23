@@ -5536,6 +5536,7 @@ plist_t restore_supported_data_types()
 plist_t restore_supported_message_types()
 {
 	plist_t dict = plist_new_dict();
+	int previous_restore_log = env_on("MBOOT_PREVIOUS_RESTORE_LOG");
 	plist_dict_set_item(dict, "AsyncDataRequestMsg", plist_new_bool(1));
 	plist_dict_set_item(dict, "AsyncWait", plist_new_bool(1));
 	plist_dict_set_item(dict, "BBUpdateStatusMsg", plist_new_bool(0));
@@ -5544,7 +5545,10 @@ plist_t restore_supported_message_types()
 	plist_dict_set_item(dict, "DataRequestMsg", plist_new_bool(0));
 	plist_dict_set_item(dict, "FDRSubmit", plist_new_bool(1));
 	plist_dict_set_item(dict, "MsgType", plist_new_bool(0));
-	plist_dict_set_item(dict, "PreviousRestoreLogMsg", plist_new_bool(0));
+	plist_dict_set_item(dict, "PreviousRestoreLogMsg", plist_new_bool(previous_restore_log));
+	if (previous_restore_log) {
+		logger(LL_INFO, "Advertising PreviousRestoreLogMsg support by request\n");
+	}
 	plist_dict_set_item(dict, "ProgressMsg", plist_new_bool(0));
 	plist_dict_set_item(dict, "ProvisioningAck", plist_new_bool(0));
 	plist_dict_set_item(dict, "ProvisioningInfo", plist_new_bool(0));
