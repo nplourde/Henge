@@ -6131,6 +6131,30 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	}
 	plist_dict_set_item(opts, "SystemPartitionPadding", spp);
 
+	/* MBOOT_SKIP_UCRT asks the guest to skip the step it knows as
+	 * create_production_ucrt (ladder step 0xf09). The option name and its own
+	 * message sit next to each other in restored_external's __cstring: 0x10011f391
+	 * "SkipProductionUCRTRetrieval" and 0x10011f3ad "Skipping UCRT retrieval in
+	 * response to restore options.\n"; the sibling pair 0x10011f3e6
+	 * "FailWhenUCRTFails" / "Retrieving production UCRT failed, but proceeding
+	 * anyways (FailWhenUCRTFails RestoreOption == 0)" is what says these are restore
+	 * options the guest reads rather than internal flags. Why ask for the skip:
+	 * every CHECKPOINT_ERROR_ in build/tmp/fromdevice.txt:2394-2403 reads "Missing or
+	 * invalid required option: SOCKSProxyHost"; that format string is paired with the
+	 * SOCKSProxyHost/SOCKSProxyPort names in exactly one guest frame, 0x1000e6aa4,
+	 * whose remaining vocabulary is scrtAttestation, dcrtAttestation and "UCRT is
+	 * unavailable."; and neither our host tree nor the wire capture mentions UCRT at
+	 * all. If the checkpoint text changes when this is set, that frame is on the UCRT
+	 * path and the error object is being reused across checkpoints; if it does not,
+	 * the second candidate is frame 0x1000e8224. See docs/RESTORE-ATTEMPT.md. */
+	if (env_on("MBOOT_SKIP_UCRT")) {
+		plist_dict_set_item(opts, "SkipProductionUCRTRetrieval", plist_new_bool(1));
+		logger(LL_INFO, "Restore: SkipProductionUCRTRetrieval set by MBOOT_SKIP_UCRT\n");
+	}
+	if (env_on("MBOOT_UCRT_FAILS")) {
+		plist_dict_set_item(opts, "FailWhenUCRTFails", plist_new_bool(1));
+		logger(LL_INFO, "Restore: FailWhenUCRTFails set by MBOOT_UCRT_FAILS\n");
+	}
 	// start the restore process
 	/* MBOOT_OPTS_MEASURE says how large this request is on the wire. It is the
 	 * first large message of the session: everything the guest has answered here
