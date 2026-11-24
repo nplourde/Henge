@@ -6104,6 +6104,28 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	plist_dict_set_item(opts, "SupportedAsyncDataTypes", async_data_types);
 
 	plist_dict_set_item(opts, "RootToInstall", plist_new_bool(0));
+	/* MBOOT_ROOT_TO_INSTALL overrides that false, and it is the only way this project
+	 * can reach the guest's unticketed manifest path. The guest's predicate at
+	 * restored_external 0x10003b564 - named by its own log sub-system string
+	 * prefer_global_manifest (0x10012f5e5) - returns true only when RootToInstall is a
+	 * true CFBoolean, BundleOverrides (0x10012f53f) and OverlayRootsToInstall
+	 * (0x10012f529) are absent or empty, and neither SelectMediumSecurityBootPolicy nor
+	 * SelectPermissiveSecurityBootPolicy is set. We send none of those four, so in our
+	 * runs the predicate is exactly RootToInstall. Its consumer 0x10002df6c, called
+	 * with w2 = 1 at 0x1000148b0 (the recoveryOS dict at [[ctx+0x20]+8]+0x18, and we do
+	 * set InstallRecoveryOS = 1 at :6006), asks for "RecoveryOSRootTicketData" via
+	 * 0x1000275ec when the predicate is false and for "__GlobalManifest__" via
+	 * 0x100033cc8 when it is true; the three names are the __DATA_CONST slots
+	 * 0x1001f33d0, 0x1001f33f0 and, for the non-recoveryOS call at 0x10001480c,
+	 * 0x1001f3368 ("RootTicket"). RootToInstall has exactly one reader in the whole
+	 * guest binary, so nothing else in the guest changes. What the guest logs is
+	 * "Requesting global manifest instead of personalized OS manifest" (0x100128fda)
+	 * against "Requesting personalized OS manifest" (0x10012901a); we observe the
+	 * difference for free in the request census. See docs/RESTORE-ATTEMPT.md. */
+	if (env_on("MBOOT_ROOT_TO_INSTALL")) {
+		plist_dict_set_item(opts, "RootToInstall", plist_new_bool(1));
+		logger(LL_INFO, "Restore: RootToInstall forced true by MBOOT_ROOT_TO_INSTALL\n");
+	}
 	char* guid = generate_guid();
 	if (guid) {
 		plist_dict_set_item(opts, "UUID", plist_new_string(guid));
