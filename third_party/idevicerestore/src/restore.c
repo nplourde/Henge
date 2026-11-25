@@ -6556,6 +6556,37 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	 * - QueryType, SetState, CopyDeviceProperties - is a few hundred bytes, and
 	 * the one message that fails to arrive is this one, so size is a variable
 	 * worth having a number for (docs/RESTORE-ATTEMPT.md). */
+	/* mBoot: the version number we announce in StartRestore is a number the guest
+	 * compares, not just a handshake field. 0x100013dd8 in the ramdisk
+	 * (build/restored_external-run345) reads it out of the StartRestore dictionary
+	 * with CFDictionaryGetValue (stub 0x10010fb44) and the CFString
+	 * 'RestoreProtocolVersion' (__cfstring 0x1001f1f20), then CFNumberGetValue, then
+	 * logs 'client protocol version %d', and then stores three things: a byte when
+	 * the version is >= 12, another byte when it is not 12, and a global byte at
+	 * 0x1002143ca when it is >= 15. What those bytes gate is unknown - the reads of
+	 * them cannot be found by matching the three-instruction access shape, because
+	 * that shape appears both through a heap context pointer and through a block
+	 * literal's __block cell, and the two are unrelated variables. (An earlier note
+	 * in docs/RESTORE-ATTEMPT.md section 20 claimed one of them was the byte behind
+	 * 'Skipping local policy generation.'; that was that collision, and the cell
+	 * analysis in the earlier section 'The skip byte is a constant written by the
+	 * ladder prologue' is the one that holds.)
+	 *
+	 * The device announces 15 in QueryType and echoes it in its StartRestore answer,
+	 * and we normally answer with exactly what the device said, so 15 is the value
+	 * the guest has always compared against here. This knob changes only the number
+	 * we announce - it is a way to see which guest behaviour is version-keyed, and
+	 * 12 is the one value that takes the >= 12 branch without the != 12 branch. */
+	uint64_t announce_version = client->restore->protocol_version;
+	{
+		const char *pv = getenv("MBOOT_RESTORE_PROTOCOL_VERSION");
+		if (pv && *pv) {
+			announce_version = strtoull(pv, NULL, 10);
+			logger(LL_INFO, "Restore: StartRestore will announce RestoreProtocolVersion %llu although the device announced %llu\n",
+				(unsigned long long)announce_version,
+				(unsigned long long)client->restore->protocol_version);
+		}
+	}
 	if (env_on("MBOOT_OPTS_MEASURE")) {
 		char *xm = NULL;
 		uint32_t xl = 0;
@@ -6563,7 +6594,7 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 		plist_dict_set_item(probe, "Request", plist_new_string("StartRestore"));
 		plist_dict_set_item(probe, "RestoreOptions", plist_copy(opts));
 		plist_dict_set_item(probe, "RestoreProtocolVersion",
-				plist_new_uint(client->restore->protocol_version));
+				plist_new_uint(announce_version));
 		plist_to_xml(probe, &xm, &xl);
 		if (xm) {
 			logger(LL_INFO, "Restore: the StartRestore request will be %u byte(s) of XML\n", xl);
@@ -6583,7 +6614,7 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 		plist_dict_set_item(opts, "AutoBootDelay", plist_new_uint(0));
 		logger(LL_INFO, "Restore: RestoreOptions cut to a minimal dict by MBOOT_OPTS_MINIMAL\n");
 	}
-	restore_error = restored_start_restore(restore, opts, client->restore->protocol_version);
+	restore_error = restored_start_restore(restore, opts, announce_version);
 	if (restore_error != RESTORE_E_SUCCESS) {
 		logger(LL_ERROR, "Unable to start the restore process (%d)\n", restore_error);
 		/* MBOOT_OPTS_PROBE_REPLY looks for a message already waiting on the
