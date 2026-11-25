@@ -6147,9 +6147,59 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	 * "Requesting global manifest instead of personalized OS manifest" (0x100128fda)
 	 * against "Requesting personalized OS manifest" (0x10012901a); we observe the
 	 * difference for free in the request census. See docs/RESTORE-ATTEMPT.md. */
-	if (env_on("MBOOT_ROOT_TO_INSTALL")) {
-		plist_dict_set_item(opts, "RootToInstall", plist_new_bool(1));
-		logger(LL_INFO, "Restore: RootToInstall forced true by MBOOT_ROOT_TO_INSTALL\n");
+	/* MBOOT_ROOT_TO_INSTALL=1 sends true, =0 or =false sends a false CFBoolean, and not
+	 * setting it sends nothing. The third case is not the same as the second: the guest's
+	 * predicate at 0x10003b564 tests each fetched value with `cbz` and jumps over the
+	 * assignment when the key is missing (0x10003b5e4 for RootToInstall, 0x10003b60c for
+	 * OverlayRootsToInstall, 0x10003b620 for SelectMediumSecurityBootPolicy), which leaves
+	 * the result register holding the caller's value - an indeterminate w23. Only
+	 * SelectPermissiveSecurityBootPolicy (0x10003b634, whose missing branch writes
+	 * `mov w8, #0`) and BundleOverrides (0x10003b60c to 0x10003b64c, `mov w21, #1`) have a
+	 * defined value when absent. Run 373's guest log printed
+	 * "prefer_global_manifest: Full security requested. Using personalized manifest."
+	 * without us sending any of the five, which is what that indeterminacy looks like.
+	 *
+	 * The five keys and what the predicate does with them, read out of the image with the
+	 * chained fixups decoded (scripts/fixups.py) - the stubs name the accessors:
+	 *   RootToInstall                      0x1001feb70  _CFBooleanGetValue  -> w23
+	 *   OverlayRootsToInstall              0x1001feb90  _CFArrayGetCount    -> w22 (count>0)
+	 *   BundleOverrides                    0x1001febb0  _CFDictionaryGetCount -> w21 (count<1)
+	 *   SelectMediumSecurityBootPolicy     0x1001febd0  _CFBooleanGetValue  -> w20
+	 *   SelectPermissiveSecurityBootPolicy 0x1001febf0  _CFBooleanGetValue  -> w8
+	 *   w8' = w20 | w8; w9 = ~(w23|w8') | w22; w19 = w21 & ~w9
+	 * and w19 picks which of three log strings is printed (0x10012f653 full security,
+	 * 0x10012f5fc downgrade with roots, 0x10012f591 "downgrade requested with no roots.
+	 * Using global manifest"), so the log line reports the option state while the return
+	 * value - what selects "__GlobalManifest__" (0x100033cc8) from "RecoveryOSRootTicketData"
+	 * (0x1000275ec) in the consumer 0x10002df6c - is computed after it. Don't read the
+	 * message as the decision; it is the state, and the decision needs 0x100033cc8 sighted.
+	 */
+	if (getenv("MBOOT_ROOT_TO_INSTALL") && getenv("MBOOT_ROOT_TO_INSTALL")[0]) {
+		int on = env_on("MBOOT_ROOT_TO_INSTALL");
+		plist_dict_set_item(opts, "RootToInstall", plist_new_bool(on));
+		logger(LL_INFO, "Restore: RootToInstall=%d set by MBOOT_ROOT_TO_INSTALL\n", on);
+	}
+	/* The two downgrade flags, and the array whose count decides "with roots" or "with no
+	 * roots". Sending all three false is the only deterministic way to make w19 zero, and
+	 * w19 zero is the only way the guest prints its "Using global manifest" string.
+	 * BundleOverrides is a dictionary, not a bool or an array, so it is not covered here;
+	 * a non-empty BundleOverrides would also drive w19 to zero. */
+	if (getenv("MBOOT_SELECT_MEDIUM_POLICY") && getenv("MBOOT_SELECT_MEDIUM_POLICY")[0]) {
+		int on = env_on("MBOOT_SELECT_MEDIUM_POLICY");
+		plist_dict_set_item(opts, "SelectMediumSecurityBootPolicy", plist_new_bool(on));
+		logger(LL_INFO, "Restore: SelectMediumSecurityBootPolicy=%d set by MBOOT_SELECT_MEDIUM_POLICY\n", on);
+	}
+	if (getenv("MBOOT_SELECT_PERMISSIVE_POLICY") && getenv("MBOOT_SELECT_PERMISSIVE_POLICY")[0]) {
+		int on = env_on("MBOOT_SELECT_PERMISSIVE_POLICY");
+		plist_dict_set_item(opts, "SelectPermissiveSecurityBootPolicy", plist_new_bool(on));
+		logger(LL_INFO, "Restore: SelectPermissiveSecurityBootPolicy=%d set by MBOOT_SELECT_PERMISSIVE_POLICY\n", on);
+	}
+	if (getenv("MBOOT_OVERLAY_ROOTS") && getenv("MBOOT_OVERLAY_ROOTS")[0]) {
+		plist_t arr = plist_new_array();
+		plist_array_append_item(arr, plist_new_string(getenv("MBOOT_OVERLAY_ROOTS")));
+		plist_dict_set_item(opts, "OverlayRootsToInstall", arr);
+		logger(LL_INFO, "Restore: OverlayRootsToInstall has one entry (%s) set by MBOOT_OVERLAY_ROOTS\n",
+			getenv("MBOOT_OVERLAY_ROOTS"));
 	}
 	char* guid = generate_guid();
 	if (guid) {
