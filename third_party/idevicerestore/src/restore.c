@@ -6177,6 +6177,67 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 		plist_dict_set_item(opts, "FailWhenUCRTFails", plist_new_bool(1));
 		logger(LL_INFO, "Restore: FailWhenUCRTFails set by MBOOT_UCRT_FAILS\n");
 	}
+	/* MBOOT_SOCKS_PROXY "<host>[:<port>]" sends the two options whose absence the guest
+	 * keeps reporting. Read the failure text rather than the checkpoint id: in run 363 the
+	 * first failure is 0xF09 create_production_ucrt at 12:29:35.575, and 27 later steps from
+	 * 0x64D check_mounted to 0x647 cleanup_check_result carry the same string, which is why
+	 * the id ladder was never the place to look (scripts/ladder-probe.py lays the static
+	 * ladder next to a log and reproduces 126 reported / 28 failed for run 363).
+	 *
+	 * The string comes from one place: the frame at restored_external 0x1000e6aa4 fetches a
+	 * key and, when the value fails a type test, reports "Missing or invalid required
+	 * option: %@" (0x100148057) with that key. The keys are __DATA_CONST slots, hidden by
+	 * chained fixups until scripts/fixups.py decodes them: 0x1001f62d0 is the CFString
+	 * SOCKSProxyHost and 0x1001f62d8 is SOCKSProxyPort, checked in that order, so the host
+	 * name is the first thing the frame rejects and the message we see names it. The type
+	 * tests are the helpers 0x1000dc574 and 0x1000dc484, and each one's class reference is
+	 * an auth-bind whose import name is _OBJC_CLASS_$_NSString and _OBJC_CLASS_$_NSNumber:
+	 * the value has to be a string and a number, not either one loosely.
+	 *
+	 * What the dict is comes from the caller at 0x100026120, which builds an
+	 * NSMutableDictionary (auth-bind to _OBJC_CLASS_$_NSMutableDictionary, import 972),
+	 * stores its own x1/x2 under those two keys plus SystemMountPath (0x1001f5ef0) and
+	 * dcrtAttestation (0x1001f5fd0) with value __kCFBooleanTrue, logs "Options: %s"
+	 * (0x100126d1f) and "Issuing DCRT request and waiting for up to %ld seconds." - so the
+	 * proxy is for the guest's own DCRT/UCRT request, not for our link. And where the guest
+	 * gets proxy values is 0x1000ecbe8, which reads SOCKSProxyHost, SOCKSProxyPort,
+	 * NetworkProxyHost, NetworkProxyPort, NetworkServiceType and NetworkSecondaryIdentifier
+	 * out of an options object through the getter stub 0x1001154c0. This knob is that object
+	 * as seen from the host; it is the only channel we control that reaches that read.
+	 *
+	 * The other source, seen for the first time in run 369 (MBOOT_RESTORE_LOG_TAP, which is
+	 * the guest's ramdisk log and finally answered for): the guest opens
+	 * /usr/local/share/restore/options.plist and options.vma2macos.plist and gets
+	 * "NSPOSIXErrorDomain/2: create_dictionary_from_plist: unable to open plist" twice, at
+	 * the step it logs as RESTORED:[0x0601] copy_restore_options. Whether those files feed
+	 * the same object is not established, and we cannot write to a signed ramdisk. Also
+	 * unestablished: the frame's proxy-required branch is gated by a bit from an object
+	 * property ([x28+0x540] through 0x100116480 and 0x100115b80, tested with tbz w23,#0 at
+	 * 0x1000e6d00), and nothing here says what sets it. Run 363 is the caution: it proved
+	 * SkipProductionUCRTRetrieval arrived on the wire (StartRestore grew from 6401 to 6452
+	 * bytes) and changed nothing at all, so an option arriving is not an option obeyed. */
+	if (env_on("MBOOT_SOCKS_PROXY")) {
+		const char *px = getenv("MBOOT_SOCKS_PROXY");
+		const char *colon = strrchr(px, ':');
+		char host[256];
+		uint64_t port = 1080;
+		if (colon && colon[1]) {
+			size_t n = (size_t)(colon - px);
+			if (n >= sizeof(host))
+				n = sizeof(host) - 1;
+			memcpy(host, px, n);
+			host[n] = '\0';
+			port = (uint64_t)strtoull(colon + 1, NULL, 10);
+		} else {
+			snprintf(host, sizeof(host), "%s", px);
+		}
+		/* plist_new_string copies, so host can be stack storage (plist_new_string_nocopy
+		 * would keep the ":1080" tail as part of the value anyway). */
+		plist_dict_set_item(opts, "SOCKSProxyHost", plist_new_string(host));
+		plist_dict_set_item(opts, "SOCKSProxyPort", plist_new_uint(port));
+		logger(LL_INFO, "Restore: SOCKSProxyHost=%s SOCKSProxyPort=%" PRIu64
+			" set by MBOOT_SOCKS_PROXY\n", host, port);
+	}
 	// start the restore process
 	/* MBOOT_OPTS_MEASURE says how large this request is on the wire. It is the
 	 * first large message of the session: everything the guest has answered here
