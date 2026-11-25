@@ -4490,6 +4490,66 @@ struct _restore_send_file_data_ctx {
 	uint32_t tag;
 };
 
+static int restore_dispatch_message(struct idevicerestore_client_t* client, plist_t message);
+
+/* mBoot: the guest pulls as well as being pushed to. Run 374's byte dump of the
+ * restore connection ends with the guest's last request -
+ *   {"MsgType":"DataRequestMsg","DataType":"SourceBootObjectV4","Arguments":
+ *     {"ImageName":"Cryptex1,SystemOS","Variant":"macOS Customer","IsRecoveryOS":1}}
+ * sent at 22:13:51, and 42 s later the guest's own ramdisk log said "host did not
+ * respond to file data request", which is what killed its install_splat step and
+ * then the whole attempt. Nothing reads such a request while this function is
+ * writing an image: the retry loop below is the only thing running, and the main
+ * loop only gets messages once the image is finished. So take pending messages here
+ * and dispatch them the way the main loop would.
+ *
+ * The wait is short on purpose (in libimobiledevice-glue a timeout of 0 means "wait
+ * forever": socket_check_fd maps 0 to -1) and the poll is rare on purpose, so a
+ * stream that is flowing pays near nothing - a millisecond every few megabytes -
+ * while a request that has arrived is answered at once, which is what the guest's
+ * 42 s timeout needs. Off unless MBOOT_ANSWER_DURING_PUSH is set. */
+static int _restore_answer_pending_requests(struct idevicerestore_client_t *client,
+		struct _restore_send_file_data_ctx *rctx, unsigned int wait_ms,
+		size_t done, size_t total_size)
+{
+	int answered = 0;
+	if (!env_on("MBOOT_ANSWER_DURING_PUSH") || !client || !rctx || !rctx->service)
+		return 0;
+	for (;;) {
+		plist_t msg = NULL;
+		if (_restore_service_recv_timeout(rctx->service, &msg, wait_ms)
+				!= PROPERTY_LIST_SERVICE_E_SUCCESS || !msg) {
+			if (msg)
+				plist_free(msg);
+			break;
+		}
+		logger(LL_INFO, "Restore: the guest asked for something in the middle of an image "
+			"(%zu of %zu bytes of it written); answering before continuing\n",
+			done, total_size);
+		if (restore_dispatch_message(client, msg) < 0)
+			logger(LL_ERROR, "Restore: answering that mid-transfer request failed\n");
+		plist_free(msg);
+		answered++;
+		/* only the first look waits; anything else already sent is already here */
+		wait_ms = 1;
+	}
+	return answered;
+}
+
+static unsigned long _answer_poll_bytes(void)
+{
+	const char *e = getenv("MBOOT_ANSWER_POLL_BYTES");
+	unsigned long v = e ? strtoul(e, NULL, 0) : 0;
+	return v ? v : (4UL * 1024 * 1024);
+}
+
+static unsigned int _answer_poll_ms(void)
+{
+	const char *e = getenv("MBOOT_ANSWER_POLL_MS");
+	unsigned long v = e ? strtoul(e, NULL, 0) : 0;
+	return v ? (unsigned)v : 1u;
+}
+
 static int _restore_send_file_data(struct _restore_send_file_data_ctx* rctx, const void* data, size_t size, size_t done, size_t total_size)
 {
 	/* mBoot: the tap opens here, not at the start of the session, because run
@@ -4548,6 +4608,9 @@ static int _restore_send_file_data(struct _restore_send_file_data_ctx* rctx, con
 				size, tries + 1, (now - waited_from) / 1000, done, total_size);
 		}
 		tries++;
+		/* mBoot: a shut window is exactly when the guest may be waiting for a reply of
+		 * its own; look before sleeping rather than after the image is done. */
+		_restore_answer_pending_requests(rctx->client, rctx, 10, done, total_size);
 		usleep(250000);
 	}
 	if (restore_error != RESTORE_E_SUCCESS) {
@@ -4556,6 +4619,19 @@ static int _restore_send_file_data(struct _restore_send_file_data_ctx* rctx, con
 		return -1;
 	}
 	plist_free(dict);
+
+	/* mBoot: even when writes are accepted the guest is asking questions in the
+	 * middle of this image, so look every few megabytes (MBOOT_ANSWER_POLL_BYTES
+	 * changes that spacing, MBOOT_ANSWER_POLL_MS the length of a single look). */
+	if (env_on("MBOOT_ANSWER_DURING_PUSH")) {
+		static off_t last_poll = -1;
+		if (last_poll < 0 || (off_t)done < last_poll)
+			last_poll = 0;
+		if ((off_t)done - last_poll >= (off_t)_answer_poll_bytes()) {
+			last_poll = (off_t)done;
+			_restore_answer_pending_requests(rctx->client, rctx, _answer_poll_ms(), done, total_size);
+		}
+	}
 
 	/* special handling for AEA image format */
 	if (data != NULL && size >= 4 && done == 0 && (memcmp(data, "AEA1", 4) == 0)) {
@@ -5697,6 +5773,167 @@ static int restore_wait_for_reconnect(struct idevicerestore_client_t* client)
 }
 #endif
 
+/* mBoot: the message dispatch of the restore loop, split out of restore_device()
+ * so that a message arriving while an image is still being written can be answered
+ * by exactly the code the loop uses (see _restore_answer_pending_requests). The loop
+ * now calls this; what the body does is unchanged, including the order of branches.
+ * The one deliberate difference: the caller owns the message, so the "no MsgType"
+ * branch returns instead of freeing and continuing. */
+static int restore_dispatch_message(struct idevicerestore_client_t* client, plist_t message)
+{
+	plist_t node = NULL;
+	char* type = NULL;
+	restored_client_t restore = client->restore->client;
+	int err = 0;
+
+	// discover what kind of message has been received
+	node = plist_dict_get_item(message, "MsgType");
+	if (!node || plist_get_node_type(node) != PLIST_STRING) {
+		logger(LL_DEBUG, "Unknown message received:\n");
+		logger_dump_plist(LL_DEBUG, message, 1);
+		return 0;
+	}
+	plist_get_string_val(node, &type);
+
+	// data request messages are sent by restored whenever it requires
+	// files sent to the server by the client. these data requests include
+	// SystemImageData, RootTicket, KernelCache, NORData and BasebandData requests
+	if (!strcmp(type, "DataRequestMsg")) {
+		err = restore_handle_data_request_msg(client, message);
+	}
+
+	// async data request message
+	else if (!strcmp(type, "AsyncDataRequestMsg")) {
+		THREAD_T t = THREAD_T_NULL;
+		struct _restore_async_args* args = (struct _restore_async_args*)malloc(sizeof(struct _restore_async_args));
+		args->client = client;
+		args->message = plist_copy(message);
+		if (thread_new(&t, _restore_handle_async_data_request, args) < 0) {
+			free(args);
+			logger(LL_ERROR, "Failed to start async data request handler thread!\n");
+			err = -1;
+			if (client->flags & FLAG_IGNORE_ERRORS) {
+				client->flags &= ~FLAG_IGNORE_ERRORS;
+			}
+		} else {
+			thread_detach(t);
+		}
+	}
+
+	// restore logs are available if a previous restore failed
+	else if (!strcmp(type, "PreviousRestoreLogMsg")) {
+		err = restore_handle_previous_restore_log_msg(restore, message);
+	}
+
+	// progress notification messages sent by the restored inform the client
+	// of it's current operation and sometimes percent of progress is complete
+	else if (!strcmp(type, "ProgressMsg")) {
+		err = restore_handle_progress_msg(client, message);
+	}
+
+	// status messages usually indicate the current state of the restored
+	// process or often to signal an error has been encountered
+	else if (!strcmp(type, "StatusMsg")) {
+		err = restore_handle_status_msg(client, message);
+		if (restore_finished) {
+			plist_t dict = plist_new_dict();
+			plist_dict_set_item(dict, "MsgType", plist_new_string("ReceivedFinalStatusMsg"));
+			restored_send(restore, dict);
+			plist_free(dict);
+			client->flags |= FLAG_QUIT;
+		}
+	}
+
+	else if (!strcmp(type, "CheckpointMsg")) {
+		uint64_t ckpt_id;
+		int64_t ckpt_res;
+		uint8_t ckpt_complete = 0;
+		const char* ckpt_name = NULL;
+		// Get checkpoint id
+		node = plist_dict_get_item(message, "CHECKPOINT_ID");
+		if (!node || plist_get_node_type(node) != PLIST_INT) {
+			logger(LL_DEBUG, "Failed to parse checkpoint id from checkpoint plist\n");
+			err = -1;
+			free(type);
+			return err;
+		}
+		plist_get_uint_val(node, &ckpt_id);
+		// Get checkpoint_name
+		node = plist_dict_get_item(message, "CHECKPOINT_NAME");
+		ckpt_name = (node) ? plist_get_string_ptr(node, NULL) : "unknown";
+		// Get checkpoint result
+		node = plist_dict_get_item(message, "CHECKPOINT_RESULT");
+		if (!node || plist_get_node_type(node) != PLIST_INT) {
+			logger(LL_DEBUG, "Failed to parse checkpoint result from checkpoint plist\n");
+			err = -1;
+			free(type);
+			return err;
+		}
+		plist_get_int_val(node, &ckpt_res);
+		// Get checkpoint complete
+		node = plist_dict_get_item(message, "CHECKPOINT_COMPLETE");
+		if (PLIST_IS_BOOLEAN(node)) {
+			plist_get_bool_val(node, &ckpt_complete);
+		}
+
+		if (ckpt_complete) {
+			logger(LL_VERBOSE, "Checkpoint completed id: 0x%" PRIX64 " (%s) result=%" PRIi64 "\n", ckpt_id, ckpt_name, ckpt_res);
+		} else {
+			logger(LL_VERBOSE, "Checkpoint started   id: 0x%" PRIX64 " (%s)\n", ckpt_id, ckpt_name);
+		}
+		checkpoint_dump_message(message);
+		node = plist_dict_get_item(message, "CHECKPOINT_WARNING");
+		if (node) {
+			logger(LL_VERBOSE, "Checkpoint WARNING id: 0x%" PRIX64 " result=%" PRIi64 ": %s\n", ckpt_id, ckpt_res, plist_get_string_ptr(node, NULL));
+		}
+		node = plist_dict_get_item(message, "CHECKPOINT_ERROR");
+		if (node) {
+			logger(LL_VERBOSE, "Checkpoint FAILURE id: 0x%" PRIX64 " result=%" PRIi64 ": %s\n", ckpt_id, ckpt_res, plist_get_string_ptr(node, NULL));
+		}
+	}
+
+	// baseband update message
+	else if (!strcmp(type, "BBUpdateStatusMsg")) {
+		err = restore_handle_bb_update_status_msg(client, message);
+	}
+
+	// baseband updater output data request
+	else if (!strcmp(type, "BasebandUpdaterOutputData")) {
+		err = restore_handle_baseband_updater_output_data(client, message);
+	}
+
+	// handle restored crash, print backtrace
+	else if (!strcmp(type, "RestoredCrash")) {
+		err = restore_handle_restored_crash(client, message);
+	}
+
+	// handle async wait
+	else if (!strcmp(type, "AsyncWait")) {
+		err = restore_handle_async_wait(client, message);
+	}
+
+	else if (!strcmp(type, "RestoreAttestation")) {
+		err = restore_handle_restore_attestation(client, message);
+	}
+
+	else if (!strcmp(type, "RestoreProtocol")) {
+		logger(LL_DEBUG, "RestoreProtocol message:\n");
+		logger_dump_plist(LL_DEBUG, message, 1);
+	}
+
+	// there might be some other message types i'm not aware of, but I think
+	// at least the "previous error logs" messages usually end up here
+	else {
+		logger(LL_DEBUG, "Unknown message type received\n");
+		logger_dump_plist(LL_DEBUG, message, 1);
+	}
+
+
+	free(type);
+	return err;
+}
+
+
 int restore_device(struct idevicerestore_client_t* client, plist_t build_identity)
 {
 	int err = 0;
@@ -6410,147 +6647,15 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 #endif
 
 		// discover what kind of message has been received
-		node = plist_dict_get_item(message, "MsgType");
-		if (!node || plist_get_node_type(node) != PLIST_STRING) {
-			logger(LL_DEBUG, "Unknown message received:\n");
-			logger_dump_plist(LL_DEBUG, message, 1);
+		err = restore_dispatch_message(client, message);
+		if (err < 0) {
+			/* mBoot: two checkpoint-parsing paths used to break straight out of this loop
+			 * from inside the dispatch chain; the extracted function returns instead, so the
+			 * loop leaves here rather than doing another blocking receive first. */
 			plist_free(message);
 			message = NULL;
-			continue;
+			break;
 		}
-		plist_get_string_val(node, &type);
-
-		// data request messages are sent by restored whenever it requires
-		// files sent to the server by the client. these data requests include
-		// SystemImageData, RootTicket, KernelCache, NORData and BasebandData requests
-		if (!strcmp(type, "DataRequestMsg")) {
-			err = restore_handle_data_request_msg(client, message);
-		}
-
-		// async data request message
-		else if (!strcmp(type, "AsyncDataRequestMsg")) {
-			THREAD_T t = THREAD_T_NULL;
-			struct _restore_async_args* args = (struct _restore_async_args*)malloc(sizeof(struct _restore_async_args));
-			args->client = client;
-			args->message = plist_copy(message);
-			if (thread_new(&t, _restore_handle_async_data_request, args) < 0) {
-				free(args);
-				logger(LL_ERROR, "Failed to start async data request handler thread!\n");
-				err = -1;
-				if (client->flags & FLAG_IGNORE_ERRORS) {
-					client->flags &= ~FLAG_IGNORE_ERRORS;
-				}
-			} else {
-				thread_detach(t);
-			}
-		}
-
-		// restore logs are available if a previous restore failed
-		else if (!strcmp(type, "PreviousRestoreLogMsg")) {
-			err = restore_handle_previous_restore_log_msg(restore, message);
-		}
-
-		// progress notification messages sent by the restored inform the client
-		// of it's current operation and sometimes percent of progress is complete
-		else if (!strcmp(type, "ProgressMsg")) {
-			err = restore_handle_progress_msg(client, message);
-		}
-
-		// status messages usually indicate the current state of the restored
-		// process or often to signal an error has been encountered
-		else if (!strcmp(type, "StatusMsg")) {
-			err = restore_handle_status_msg(client, message);
-			if (restore_finished) {
-				plist_t dict = plist_new_dict();
-				plist_dict_set_item(dict, "MsgType", plist_new_string("ReceivedFinalStatusMsg"));
-				restored_send(restore, dict);
-				plist_free(dict);
-				client->flags |= FLAG_QUIT;
-			}
-		}
-
-		else if (!strcmp(type, "CheckpointMsg")) {
-			uint64_t ckpt_id;
-			int64_t ckpt_res;
-			uint8_t ckpt_complete = 0;
-			const char* ckpt_name = NULL;
-			// Get checkpoint id
-			node = plist_dict_get_item(message, "CHECKPOINT_ID");
-			if (!node || plist_get_node_type(node) != PLIST_INT) {
-				logger(LL_DEBUG, "Failed to parse checkpoint id from checkpoint plist\n");
-				err = -1;
-				break;
-			}
-			plist_get_uint_val(node, &ckpt_id);
-			// Get checkpoint_name
-			node = plist_dict_get_item(message, "CHECKPOINT_NAME");
-			ckpt_name = (node) ? plist_get_string_ptr(node, NULL) : "unknown";
-			// Get checkpoint result
-			node = plist_dict_get_item(message, "CHECKPOINT_RESULT");
-			if (!node || plist_get_node_type(node) != PLIST_INT) {
-				logger(LL_DEBUG, "Failed to parse checkpoint result from checkpoint plist\n");
-				err = -1;
-				break;
-			}
-			plist_get_int_val(node, &ckpt_res);
-			// Get checkpoint complete
-			node = plist_dict_get_item(message, "CHECKPOINT_COMPLETE");
-			if (PLIST_IS_BOOLEAN(node)) {
-				plist_get_bool_val(node, &ckpt_complete);
-			}
-
-			if (ckpt_complete) {
-				logger(LL_VERBOSE, "Checkpoint completed id: 0x%" PRIX64 " (%s) result=%" PRIi64 "\n", ckpt_id, ckpt_name, ckpt_res);
-			} else {
-				logger(LL_VERBOSE, "Checkpoint started   id: 0x%" PRIX64 " (%s)\n", ckpt_id, ckpt_name);
-			}
-			checkpoint_dump_message(message);
-			node = plist_dict_get_item(message, "CHECKPOINT_WARNING");
-			if (node) {
-				logger(LL_VERBOSE, "Checkpoint WARNING id: 0x%" PRIX64 " result=%" PRIi64 ": %s\n", ckpt_id, ckpt_res, plist_get_string_ptr(node, NULL));
-			}
-			node = plist_dict_get_item(message, "CHECKPOINT_ERROR");
-			if (node) {
-				logger(LL_VERBOSE, "Checkpoint FAILURE id: 0x%" PRIX64 " result=%" PRIi64 ": %s\n", ckpt_id, ckpt_res, plist_get_string_ptr(node, NULL));
-			}
-		}
-
-		// baseband update message
-		else if (!strcmp(type, "BBUpdateStatusMsg")) {
-			err = restore_handle_bb_update_status_msg(client, message);
-		}
-
-		// baseband updater output data request
-		else if (!strcmp(type, "BasebandUpdaterOutputData")) {
-			err = restore_handle_baseband_updater_output_data(client, message);
-		}
-
-		// handle restored crash, print backtrace
-		else if (!strcmp(type, "RestoredCrash")) {
-			err = restore_handle_restored_crash(client, message);
-		}
-
-		// handle async wait
-		else if (!strcmp(type, "AsyncWait")) {
-			err = restore_handle_async_wait(client, message);
-		}
-
-		else if (!strcmp(type, "RestoreAttestation")) {
-			err = restore_handle_restore_attestation(client, message);
-		}
-
-		else if (!strcmp(type, "RestoreProtocol")) {
-			logger(LL_DEBUG, "RestoreProtocol message:\n");
-			logger_dump_plist(LL_DEBUG, message, 1);
-		}
-
-		// there might be some other message types i'm not aware of, but I think
-		// at least the "previous error logs" messages usually end up here
-		else {
-			logger(LL_DEBUG, "Unknown message type received\n");
-			logger_dump_plist(LL_DEBUG, message, 1);
-		}
-
 		free(type);
 		plist_free(message);
 		message = NULL;
