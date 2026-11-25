@@ -284,48 +284,73 @@ static void *guest_log_tap_thread(void *arg)
 	idevice_connection_t connection = NULL;
 	FILE *f = NULL;
 	int attempt;
+	int round;
+	uint32_t total_bytes = 0;
 	int delay = atoi(getenv("MBOOT_RESTORE_LOG_TAP_DELAY") ? getenv("MBOOT_RESTORE_LOG_TAP_DELAY") : "0");
 
 	sleep(delay);
 
-	for (attempt = 0; attempt < 120 && connection == NULL; attempt++) {
-		if (client->restore && client->restore->device) {
-			if (idevice_connect(client->restore->device, 5000, &connection) != IDEVICE_E_SUCCESS) {
-				connection = NULL;
+	/* One round means one connection, and run 369 showed why that is not enough: the tap
+	 * connected, streamed 287,239 bytes of the ramdisk's log between 20:26 and 20:44, then
+	 * the receive failed and the thread exited - 13 minutes before the guest emitted the
+	 * first Checkpoint FAILURE, which is the only part of the attempt we wanted. Whether the
+	 * guest closed the listener or our own mux traffic tore the connection down is not known,
+	 * so each round now says which of receive's failures it was and how many bytes it got, and
+	 * the loop retries rather than ending the observation. */
+	for (round = 0; round < 24; round++) {
+		for (attempt = 0; attempt < 120 && connection == NULL; attempt++) {
+			if (client->restore && client->restore->device) {
+				if (idevice_connect(client->restore->device, 5000, &connection) != IDEVICE_E_SUCCESS) {
+					connection = NULL;
+				}
+			}
+			if (connection == NULL) {
+				sleep(2);
 			}
 		}
 		if (connection == NULL) {
-			sleep(2);
+			logger(LL_INFO, "guest log tap: round %d, port 5000 never answered, giving up\n", round);
+			fflush(stdout);
+			return NULL;
 		}
-	}
-	if (connection == NULL) {
-		logger(LL_INFO, "guest log tap: port 5000 never answered, giving up\n");
-		fflush(stdout);
-		return NULL;
-	}
 
-	f = fopen(path, "ab");
-	if (f == NULL) {
-		logger(LL_INFO, "guest log tap: connected, but cannot write %s\n", path);
+		f = fopen(path, "ab");
+		if (f == NULL) {
+			logger(LL_INFO, "guest log tap: connected, but cannot write %s\n", path);
+			fflush(stdout);
+			idevice_disconnect(connection);
+			connection = NULL;
+			continue;
+		}
+		if (round > 0) {
+			fprintf(f, "\n---- tap reconnect, round %d ----\n", round);
+		}
+		logger(LL_INFO, "guest log tap: streaming the ramdisk's log to %s (round %d)\n", path, round);
 		fflush(stdout);
+
+		int rc = IDEVICE_E_SUCCESS;
+		uint32_t round_bytes = 0;
+		for (;;) {
+			char buf[4096];
+			uint32_t nread = 0;
+			rc = idevice_connection_receive(connection, buf, sizeof(buf), &nread);
+			if (rc != IDEVICE_E_SUCCESS || nread == 0) {
+				break;
+			}
+			fwrite(buf, 1, nread, f);
+			fflush(f);
+			round_bytes += nread;
+			total_bytes += nread;
+		}
+		fclose(f);
 		idevice_disconnect(connection);
-		return NULL;
+		connection = NULL;
+		f = NULL;
+		logger(LL_INFO, "guest log tap: round %d ended after %u bytes (%u total, receive returned %d)\n",
+			round, round_bytes, total_bytes, rc);
+		fflush(stdout);
+		sleep(2);
 	}
-	logger(LL_INFO, "guest log tap: streaming the ramdisk's log to %s\n", path);
-	fflush(stdout);
-
-	for (;;) {
-		char buf[4096];
-		uint32_t nread = 0;
-		if (idevice_connection_receive(connection, buf, sizeof(buf), &nread) != IDEVICE_E_SUCCESS || nread == 0) {
-			break;
-		}
-		fwrite(buf, 1, nread, f);
-		fflush(f);
-	}
-
-	fclose(f);
-	idevice_disconnect(connection);
 	return NULL;
 }
 
