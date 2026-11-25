@@ -184,6 +184,25 @@ struct mux_connection
 	unsigned char mux_probe_byte;
 	int mux_probe_pending, mux_probes;
 
+	/* mBoot: the shut-window test in device_ask_for_window() is a window test, not
+	 * a progress test, and on a fast transfer it never stops being true: the tail of
+	 * the stream is always a little past the peer's last announcement. The counters
+	 * below are that function's own copy of "what did the peer credit the last time
+	 * I looked", for the same reason mux_report_stall() keeps a copy - and what
+	 * settled which one to believe is scripts/mux-shut-audit.py, run over runs
+	 * 369/373/374. Every shut line on their SystemOS connection sits over a span of
+	 * real traffic: run 374's "shut for 51s (peer_window=32256
+	 * outstanding_unacked=32364)" spans 492 907 724 bytes of ack movement and
+	 * 492 891 377 bytes of our payload, and the overhang at the moment of decision
+	 * was 108 bytes. Asking in that state is noise. Probing in it - which is what
+	 * three such asks lead to - is payload sent past the peer's announced window,
+	 * and in runs 373 and 374 the guest answered that byte with a reset whose own
+	 * reason string reads "handleMuxTCPInput I don't know why I'm here", 1 ms and
+	 * 3 ms later; its install_splat then reported "host did not respond to file
+	 * data request" because the connection carrying its file data had closed. */
+	uint32_t mux_ask_seen_rx_ack, mux_ask_seen_tx_seq;
+	int mux_ask_gated;
+
 	/* mBoot: a repair buffer, and the record of what this side actually put on
 	 * the wire.
 	 *
@@ -699,6 +718,15 @@ static int mux_probe_bytes_enabled(void)
 	return 1;
 }
 
+/* Should the ask path require progress before it calls a connection shut? On by
+ * default; MBOOT_MUX_SHUT_GATE=0 restores the window-only test. */
+static int mux_shut_gate_enabled(void)
+{
+	const char *s = getenv("MBOOT_MUX_SHUT_GATE");
+	if(s && *s) return strcmp(s, "0") != 0;
+	return 1;
+}
+
 /**
  * Ask a device that has shut its window and is saying nothing.
  *
@@ -713,8 +741,35 @@ static void device_ask_for_window(struct mux_connection *conn, uint64_t now)
 
 	if(conn->state != CONN_CONNECTED || outstanding == 0 || conn->sendable > 0) {
 		conn->mux_shut_since = 0;
+		conn->mux_ask_gated = 0;
+		conn->mux_ask_seen_rx_ack = conn->rx_ack;
+		conn->mux_ask_seen_tx_seq = conn->tx_seq;
 		return;
 	}
+
+	/* Is it stalled, or is it a stream? A transfer in flight has unacked bytes the
+	 * whole time, so the test above is true at 9.5 MB/s; only the peer failing to
+	 * credit anything means anything. If it credited bytes since the last look, this
+	 * is not a shut window and nothing should be sent on it - least of all a byte
+	 * outside the room the peer announced. */
+	if(mux_shut_gate_enabled() && conn->rx_ack != conn->mux_ask_seen_rx_ack) {
+		uint32_t credited = conn->rx_ack - conn->mux_ask_seen_rx_ack;
+		if(!conn->mux_ask_gated) {
+			conn->mux_ask_gated = 1;
+			usbmuxd_log(LL_INFO, "mux window: connection %u->%u of device %d fails the window "
+				"test (peer_window=%u outstanding_unacked=%u sendable=0) but the device credited "
+				"%u bytes since the last look: not stalled, not asking "
+				"(MBOOT_MUX_SHUT_GATE=0 asks anyway)",
+				conn->sport, conn->dport, conn->dev->id, conn->rx_win, outstanding, credited);
+		}
+		conn->mux_shut_since = 0;
+		conn->mux_ask_seen_rx_ack = conn->rx_ack;
+		conn->mux_ask_seen_tx_seq = conn->tx_seq;
+		return;
+	}
+	conn->mux_ask_gated = 0;
+	conn->mux_ask_seen_rx_ack = conn->rx_ack;
+	conn->mux_ask_seen_tx_seq = conn->tx_seq;
 	if(!conn->mux_shut_since) {
 		conn->mux_shut_since = now;
 		return;
