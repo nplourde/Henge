@@ -1568,6 +1568,15 @@ int idevicerestore_start(struct idevicerestore_client_t* client)
 			logger(LL_ERROR, "Unable to restore device\n");
 			return result;
 		}
+		/* mBoot: a graft that silently did not happen produces a machine that boots and answers nothing.
+		 * Ask the recovery module whether the graft it was told to make actually landed, and fail the run
+		 * here rather than an hour of booting later. */
+		if (dt_graft_gsrp_check() != 0) {
+			logger(LL_ERROR, "mBoot: the device tree graft this restore was asked to make did not "
+			       "happen, so the machine that was just written cannot answer the question it was "
+			       "written to answer\n");
+			return -1;
+		}
 	}
 
 	/* special handling of older AppleTVs as they enter Recovery mode on boot when plugged in to USB */

@@ -399,6 +399,132 @@ static void dt_graft_nvram_store(void *data, size_t size, const char *component)
 	}
 }
 
+/*
+ * mBoot 38.27: turn a SysCfg reference the guest cannot resolve into a literal.
+ *
+ * The 27.2.1 device tree carries gpu-sysmem-reserve-percent with the value "syscfg/gsrp". The high bit
+ * of that record's length field is not a string marker. 38.27 counted it on this tree: 0x80000000 sits
+ * on the length field of all 25 properties whose values read "syscfg/..." and on none of the literals,
+ * whose length fields are plain (model "VirtualMac2,1", time-stamp, target-type, role, compatible, reg).
+ * This fork already says what the bit means, four functions above, where a length is masked with the
+ * comment "a syscfg reference, still a length". A reference names a key in a store this machine has
+ * never supplied: 38.26 found no SysCfg component in any IPSW we hold and no syscfg channel in henge,
+ * and 18 of the 25 references are absent from the tree the running guest holds in RAM, which is what an
+ * unresolvable reference becomes - the property is dropped, not defaulted to zero.
+ *
+ * This one is worth resolving because of where it sits. The property exists only in the generation
+ * whose GPU driver never maps its registers (38.24: iBootStage2's own display driver walks the whole
+ * six-rung ladder against this very device, and afterwards XNU issues no accesses at all), and 38.26
+ * read the record at offset 42,236 of the decoded tree, in the gfx node, beside the reg and interrupts
+ * the driver is known to read.
+ *
+ * The edit cannot be made on the volume afterwards. Run 465 edited the tree there and iBootStage2
+ * answered with recovery mode; run 466 edited it correctly - headers verified intact, an OCTET STRING
+ * declaring exactly the payload written, one record changed, no length anywhere moved - and produced a
+ * serial byte-identical to run 465's (sha256 8159091d...), while run 464 with Apple's bytes booted the
+ * volume. Whatever records what the component is was recorded at restore time, so the change has to
+ * happen here, before the guest is told what the component is. That is the same reason the nvram-raw
+ * graft above has worked since the runs numbered in the 100s: a tree edited on this path installs, a
+ * tree edited afterwards does not install at all.
+ *
+ * Like that graft, nothing moves. The record keeps the value budget it already had: the reference bit
+ * comes off the length field and the literal goes into the budget, so every later record stays at its
+ * stride and the boot arguments' deviceTreeLength stays right.
+ */
+/* One counter for the whole restore, because the restore sends the tree twice. Run 461's log shows
+ * RestoreDeviceTree sent to the ramdisk at 19:55:14 and DeviceTree sent to the installed machine at
+ * 20:39:18, and only the installed one carries gpu-sysmem-reserve-percent. So "this component has no
+ * such record" is the expected shape of half the sends and cannot be an error on its own. What would be
+ * an error is a restore in which no component ever did, and that is what dt_graft_gsrp_check reports,
+ * from idevicerestore.c after restore_device returns: a run whose graft silently failed would spend an
+ * hour booting and then answer a GPU question about a tree that was never changed. */
+static int gsrp_records_grafted = 0;
+static int gsrp_budget_violation = 0;
+
+int dt_graft_gsrp_check(void)
+{
+	const char *give = getenv("MBOOT_DT_GSRP");
+
+	if (!give || !*give) {
+		return 0;					/* not asked for: nothing can have gone wrong */
+	}
+	if (gsrp_budget_violation) {
+		logger(LL_ERROR, "mBoot: MBOOT_DT_GSRP=%s does not fit the value budget the property record "
+		       "already has, so nothing was written and the installed tree still holds the SysCfg "
+		       "reference.\n", give);
+		return -1;
+	}
+	if (gsrp_records_grafted == 0) {
+		logger(LL_ERROR, "mBoot: the restore finished and no DeviceTree component it sent carried a "
+		       "gpu-sysmem-reserve-percent record, though MBOOT_DT_GSRP=%s was asked for. Every GPU "
+		       "register question this machine will now answer is a question about a tree that was "
+		       "never changed.\n", give);
+		return -1;
+	}
+	logger(LL_INFO, "mBoot: MBOOT_DT_GSRP=%s was applied to %d record(s): the installed device tree now "
+	       "holds a literal where the guest would otherwise have asked a SysCfg store that this machine "
+	       "has never supplied, and 18 such unanswered references are dropped from the tree rather than "
+	       "defaulted\n", give, gsrp_records_grafted);
+	return 0;
+}
+
+static int dt_graft_syscfg_literal(void *data, size_t size, const char *component)
+{
+	const char *give = getenv("MBOOT_DT_GSRP");	/* the literal to write, e.g. "16" */
+	static const char prop[32] = "gpu-sysmem-reserve-percent";
+	unsigned char *base = (unsigned char *)data;
+	size_t i;
+	int hits = 0;
+
+	if (!give || !*give) {
+		return 0;					/* not asked for: not this kind of run */
+	}
+	for (i = 0; i + 36 <= size; i += 4) {
+		uint32_t before, len;
+		if (memcmp(base + i, prop, sizeof prop) != 0) {
+			continue;
+		}
+		before = dt_get_u32(base + i + 32);
+		if (!(before & 0x80000000u)) {
+			logger(LL_INFO, "mBoot: %s already carries gpu-sysmem-reserve-percent as a literal at "
+			       "+0x%zx (length field 0x%08x), so there is no reference to resolve and nothing to "
+			       "graft\n", component, i, before);
+			hits++;
+			continue;
+		}
+		len = before & 0x0fffffffu;
+		if (len < 0x20 || i + 36 + len > size) {
+			continue;
+		}
+		if (strlen(give) + 1 > len) {
+			logger(LL_ERROR, "mBoot: gpu-sysmem-reserve-percent's value budget in %s is %u bytes and "
+			       "\"%s\" plus its NUL needs %zu. That budget is what the offset of every record behind "
+			       "it is computed from, so the replacement has to fit rather than the tree move.\n",
+			       component, len, give, strlen(give) + 1);
+			gsrp_budget_violation = 1;
+			return -1;
+		}
+		memset(base + i + 36, 0, len);
+		memcpy(base + i + 36, give, strlen(give));
+		dt_put_u32(base + i + 32, len);		/* the reference bit is what comes off */
+		logger(LL_INFO, "mBoot: %s's gpu-sysmem-reserve-percent record at +0x%zx now reads \"%s\" as a "
+		       "literal: the length field went 0x%08x -> 0x%08x and the value budget stayed %u bytes, so "
+		       "no record behind it moved. The guest had been reading \"syscfg/gsrp\" and asking a store "
+		       "this machine never answers, which is how the property vanished from its own tree\n",
+		       component, i, give, before, len, len);
+		hits++;
+	}
+	if (!hits) {
+		logger(LL_INFO, "mBoot: the %zu byte %s payload carries no gpu-sysmem-reserve-percent record, "
+		       "which is the expected shape for the ramdisk's tree; run 461 sent RestoreDeviceTree at "
+		       "19:55 and DeviceTree at 20:39. This is not a pass: the restore as a whole is checked by "
+		       "dt_graft_gsrp_check\n", size, component);
+		return 0;
+	}
+	gsrp_records_grafted += hits;
+	return 0;
+}
+
 int recovery_send_component(struct idevicerestore_client_t* client, plist_t build_identity, const char* component)
 {
 	size_t size = 0;
@@ -437,6 +563,7 @@ int recovery_send_component(struct idevicerestore_client_t* client, plist_t buil
 
 	if (strstr(component, "DeviceTree")) {
 		dt_graft_nvram_store(data, size, component);
+		(void) dt_graft_syscfg_literal(data, size, component);
 	}
 
 	logger(LL_INFO, "Sending %s (%zu bytes)...\n", component, size);
