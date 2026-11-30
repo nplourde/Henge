@@ -438,6 +438,39 @@ static void dt_graft_nvram_store(void *data, size_t size, const char *component)
  * an error is a restore in which no component ever did, and that is what dt_graft_gsrp_check reports,
  * from idevicerestore.c after restore_device returns: a run whose graft silently failed would spend an
  * hour booting and then answer a GPU question about a tree that was never changed. */
+
+/* Correction, from run 467, and it invalidates the paragraph above.
+ *
+ * The installed DeviceTree is not sent through this file at all. That send is restore.c's
+ * "About to send %s" path - restore.c:4689 and restore.c:4818 - and neither calls
+ * dt_graft_syscfg_literal, so a graft placed here can only ever reach components that go through
+ * recovery_send_component: the ramdisk's tree, the restore's kernelcache, and the rest of the
+ * boot-time set. Run 467's log is what shows this, and it shows it exactly: one instrument line at
+ * 07:41:07 about the 12,229-byte RestoreDeviceTree payload, which is this function reporting the
+ * expected absence of the record, and silence at 08:24:19 when DeviceTree itself went, which is a
+ * sender that never asks. dt_graft_gsrp_check then reports zero for the whole restore, which is the
+ * right verdict about a mechanism that was never in the path.
+ *
+ * Two more facts about this file, measured rather than assumed. idevicerestore contains no LZFSE
+ * anywhere in its source, so the component bytes it holds are compressed and a scan for a 32-byte
+ * padded property name in them cannot find the record even in a send that does come through here.
+ * And the components Apple personalizes are re-wrapped by the TSS flow, so a payload edited after
+ * personalization would not match its ticket.
+ *
+ * The disk route is closed too, by two runs rather than by reasoning: run 465 patched four copies of
+ * the tree inside the volume at remembered offsets and iBootStage2 answered with recovery mode, and
+ * run 466 patched four copies at derived offsets - framing validated by walking back to the IM4P
+ * header, reference bit cleared, value budget respected, no record moved - and produced serial
+ * byte-identical to run 465. It is the APFS System volume seal re-verifying, and it does not care
+ * which bytes changed.
+ *
+ * What is left is the copy in the guest's RAM, and hw/vmapple/vmapple.c already reaches those: the
+ * NCM property rename, the configuration-string rewrite, and the nvram-bank fix, which is what took
+ * runs 109-126 out of ramrod_wait_for_nvram and let the restore continue. That last one is the
+ * evidence that a record rewritten in RAM is a record the kernel reads. The gpu-sysmem-reserve-percent
+ * pass added there is asked for by MBOOT_ADT_GSRP=<literal>; it clears the reference bit, keeps the
+ * value area at its 12 bytes so no record behind it moves, and changes nothing when the variable is
+ * unset. Run 468 is the first boot to ask for it. */
 static int gsrp_records_grafted = 0;
 static int gsrp_budget_violation = 0;
 
