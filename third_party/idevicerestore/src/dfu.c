@@ -197,6 +197,16 @@ int dfu_send_component(struct idevicerestore_client_t* client, plist_t build_ide
 		size += fillsize;
 	}
 
+/* Defined in recovery.c. The guest of every macOS 27.2.1 attempt this repository has run is
+ * in DFU mode, so this is the sender its iBEC came out of; finding 67.5's controls have to
+ * be here as well as in recovery_send_component or they test a path nothing uses. */
+extern int mboot_send_override(const char* component, void** datap, size_t* sizep);
+
+	if (mboot_send_override(component, &data, &size) < 0) {
+		free(data);
+		return -1;
+	}
+
 	logger(LL_INFO, "Sending %s (%zu bytes)...\n", component, size);
 
 	register_progress('DFUP', "Uploading");

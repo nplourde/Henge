@@ -558,6 +558,84 @@ static int dt_graft_syscfg_literal(void *data, size_t size, const char *componen
 	return 0;
 }
 
+/* Finding 67.5's byte controls need two things the normal path cannot give: a copy of the
+ * exact bytes that go on the wire, and the ability to put different bytes there. Both names
+ * are scoped to one component - MBOOT_SEND_COMPONENT, default "iBEC" - because aiming an
+ * override at the iBEC must not quietly change what the iBSS send puts on the bus: the
+ * control would then be answering a question nobody asked.
+ *
+ *   MBOOT_SEND_DUMP=<file>   write what would be sent, then send it unchanged
+ *   MBOOT_SEND_FILE=<file>   send this file instead of that
+ *
+ * It lives here rather than in one sender because the same bytes leave this machine by two
+ * routes and only one of them was obvious: dfu_send_component (dfu.c) is what a guest in DFU
+ * mode is served - which is every attempt this repository has ever made against macOS
+ * 27.2.1, "Unable to place device into recovery mode from DFU mode" says so - and
+ * recovery_send_component (below) is what a guest already in recovery mode is served. The
+ * first controlled send of 67.5 went into recovery.c, printed nothing, and changed nothing,
+ * which is the measurement that found the second route.
+ *
+ * Reported at LL_ERROR, not LL_DEBUG, because 67.4 is the record of what a fact printed at
+ * debug level costs: an exchange that refused and said so through debug() printed nothing at
+ * the default level, and that wall took a day longer than it needed to.
+ *
+ * Returns 0 to go on sending *datap/*sizep (possibly replaced) and -1 to refuse the send: a
+ * control that silently sent the ticketed image anyway would be worse than no control. */
+int mboot_send_override(const char* component, void** datap, size_t* sizep)
+{
+	void* data = *datap;
+	size_t size = *sizep;
+	const char* which = getenv("MBOOT_SEND_COMPONENT");
+	const char* want = (which && *which) ? which : "iBEC";
+	if (strcmp(component, want) != 0) {
+		return 0;
+	}
+	const char* dump = getenv("MBOOT_SEND_DUMP");
+	const char* repl = getenv("MBOOT_SEND_FILE");
+	if (dump && *dump) {
+		FILE* f = fopen(dump, "wb");
+		int ok = f && (fwrite(data, 1, size, f) == size);
+		if (ok) {
+			fclose(f);
+			logger(LL_ERROR, "sent-bytes: %s as it would go, %zu bytes, written to %s\n",
+				      component, size, dump);
+		} else {
+			if (f) fclose(f);
+			logger(LL_ERROR, "sent-bytes: MBOOT_SEND_DUMP could not write %s. The bytes that\n"
+				      "would have been sent are therefore not on disk, so this run is not the\n"
+				      "control it was started as; refusing to continue.\n", dump);
+			return -1;
+		}
+	}
+	if (repl && *repl) {
+		FILE* f = fopen(repl, "rb");
+		long n = (f && fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
+		void* alt = (n > 0) ? malloc((size_t)n) : NULL;
+		if (!f || n < 0 || !alt || (fseek(f, 0, SEEK_SET) != 0)
+		    || (fread(alt, 1, (size_t)n, f) != (size_t)n)) {
+			if (f) fclose(f);
+			free(alt);
+			logger(LL_ERROR, "sent-bytes: MBOOT_SEND_FILE could not read %s in full. Refusing\n"
+				      "to send the ticketed image when this run asked to send that file instead.\n",
+				      repl);
+			return -1;
+		}
+		fclose(f);
+		/* The comparison is the instrumentation control: a file copied out of a
+		 * MBOOT_SEND_DUMP of the same image and identity must produce the identical
+		 * verdict, or the override path itself is what changed the outcome. */
+		logger(LL_ERROR, "sent-bytes: %s replaced by %s: %ld bytes instead of %zu - %s\n",
+			      component, repl, n, size,
+			      (n == (long)size && memcmp(alt, data, (size_t)n) == 0)
+			      ? "byte-for-byte what would have gone anyway, so this run only tests the hook"
+			      : "DIFFERENT BYTES, this is the control");
+		free(data);
+		*datap = alt;
+		*sizep = (size_t)n;
+	}
+	return 0;
+}
+
 int recovery_send_component(struct idevicerestore_client_t* client, plist_t build_identity, const char* component)
 {
 	size_t size = 0;
@@ -597,6 +675,11 @@ int recovery_send_component(struct idevicerestore_client_t* client, plist_t buil
 	if (strstr(component, "DeviceTree")) {
 		dt_graft_nvram_store(data, size, component);
 		(void) dt_graft_syscfg_literal(data, size, component);
+	}
+
+	if (mboot_send_override(component, &data, &size) < 0) {
+		free(data);
+		return -1;
 	}
 
 	logger(LL_INFO, "Sending %s (%zu bytes)...\n", component, size);
