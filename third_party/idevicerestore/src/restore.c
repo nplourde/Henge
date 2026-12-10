@@ -5662,7 +5662,10 @@ plist_t restore_supported_data_types()
 	plist_dict_set_item(dict, "FirmwareUpdaterPreflight", plist_new_bool(1));
 	plist_dict_set_item(dict, "GrapeFWData", plist_new_bool(0));
 	plist_dict_set_item(dict, "HPMFWData", plist_new_bool(0));
-	plist_dict_set_item(dict, "HostSystemTime", plist_new_bool(1));
+	// mBoot: this client advertises HostSystemTime as supported but has no handler
+	// for it, so a guest that asks at set_device_time blocks forever (FINDINGS 70).
+	// Advertise it unsupported to test whether the guest falls back to its own clock.
+	plist_dict_set_item(dict, "HostSystemTime", plist_new_bool(0));
 	plist_dict_set_item(dict, "KernelCache", plist_new_bool(0));
 	plist_dict_set_item(dict, "MessageUseStreamedImageFile", plist_new_bool(1));
 	plist_dict_set_item(dict, "NORData", plist_new_bool(0));
