@@ -31,6 +31,7 @@
 
 #ifndef _MSC_VER
 #include <unistd.h>
+#include <sys/stat.h>
 #else
 #include <windows.h>
 #define sleep(n) Sleep(n * 1000)
@@ -1765,9 +1766,48 @@ static size_t tss_write_callback(char* data, size_t size, size_t nmemb, tss_resp
 	return total;
 }
 
+/* mBoot: write one artifact of a signing exchange into a directory the caller
+ * named. Nothing here is worth an error path: if the directory cannot be made or
+ * the file cannot be opened, the exchange goes ahead exactly as it would have. */
+static void mboot_tss_dump_file(const char* dir, const char* name, const char* data, size_t length)
+{
+#ifdef _MSC_VER
+	return;
+#else
+	char path[4096];
+	FILE* f = NULL;
+
+	if (!dir || !*dir || !name || !data || length == 0) {
+		return;
+	}
+	if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) {
+		return;
+	}
+	mkdir(dir, 0777);
+	f = fopen(path, "wb");
+	if (!f) {
+		return;
+	}
+	fwrite(data, 1, length, f);
+	fclose(f);
+#endif
+}
+
 plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 {
 	debug_plist(tss_request);
+
+	/* An attempt that cannot say what it asked for is not evidence. When
+	 * MBOOT_TSS_DUMP names a directory, the exact bytes of each request go there
+	 * before anything else happens and the answer follows it, numbered in the
+	 * order they were sent - which is how a rejected image is traced back to the
+	 * ticket it was personalized for, and how a refused request stops being
+	 * invisible: a non-success status is reported through debug(), and debug()
+	 * prints nothing at the default level. */
+	const char* mboot_dump_dir = getenv("MBOOT_TSS_DUMP");
+	static int mboot_dump_seq = 0;
+	int mboot_dump_this = 0;
+	char mboot_dump_name[128];
 
 	char* request = NULL;
 	int status_code = -1;
@@ -1786,6 +1826,12 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 	};
 
 	plist_to_xml(tss_request, &request, &size);
+
+	if (mboot_dump_dir && *mboot_dump_dir) {
+		mboot_dump_this = ++mboot_dump_seq;
+		snprintf(mboot_dump_name, sizeof(mboot_dump_name), "request-%02d.plist", mboot_dump_this);
+		mboot_tss_dump_file(mboot_dump_dir, mboot_dump_name, request, strlen(request));
+	}
 
 	tss_response* response = NULL;
 	memset(curl_error_message, '\0', CURL_ERROR_SIZE);
@@ -1889,6 +1935,10 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 		} else {
 			error("ERROR: TSS request failed: %s (status=%d)\n", curl_error_message, status_code);
 		}
+		if (mboot_dump_this && response && response->length > 0) {
+			snprintf(mboot_dump_name, sizeof(mboot_dump_name), "request-%02d.failed.txt", mboot_dump_this);
+			mboot_tss_dump_file(mboot_dump_dir, mboot_dump_name, response->content, response->length);
+		}
 		free(request);
 		if (response) free(response->content);
 		if (response) free(response);
@@ -1908,6 +1958,10 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 	plist_t tss_resp = NULL;
 	tss_size = response->length - (tss_data - response->content);
 	plist_from_xml(tss_data, tss_size, &tss_resp);
+	if (mboot_dump_this) {
+		snprintf(mboot_dump_name, sizeof(mboot_dump_name), "request-%02d.response.plist", mboot_dump_this);
+		mboot_tss_dump_file(mboot_dump_dir, mboot_dump_name, tss_data, tss_size);
+	}
 	free(response->content);
 	free(response);
 
