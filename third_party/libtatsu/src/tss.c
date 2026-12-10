@@ -187,6 +187,30 @@ int tss_request_add_local_policy_tags(plist_t request, plist_t parameters)
 	return 0;
 }
 
+/*
+ * Is `name` one of the ':'-separated entries of `list`?
+ *
+ * A colon, never a comma: Apple's manifest property names carry commas
+ * themselves - "Ap,Timestamp", "Ap,VM" - so a comma cannot separate two of them.
+ * An earlier version of this switch split on commas and so matched nothing:
+ * MBOOT_TSS_OMIT=Ap,Timestamp parsed as the two names "Ap" and "Timestamp", named
+ * neither property it was set to leave out, and sent the full request in silence.
+ */
+static int tss_manifest_prop_listed(const char *list, const char *name)
+{
+	size_t nlen = strlen(name);
+	const char *p = list;
+	while (p && *p) {
+		const char *colon = strchr(p, ':');
+		size_t len = colon ? (size_t)(colon - p) : strlen(p);
+		if (len == nlen && !strncmp(p, name, len)) {
+			return 1;
+		}
+		p = colon ? colon + 1 : NULL;
+	}
+	return 0;
+}
+
 int tss_parameters_add_from_manifest(plist_t parameters, plist_t build_identity, bool include_manifest)
 {
 	plist_t node = NULL;
@@ -323,31 +347,64 @@ int tss_parameters_add_from_manifest(plist_t parameters, plist_t build_identity,
 	 * A build identity can name manifest properties that the request has to carry
 	 * and that no platform had before. Info/RequestManifestProperties is that
 	 * list, and macOS 27.2.1's vma2macosap identity uses it for exactly two
-	 * names: Ap,Timestamp and Ap,VM. Neither reaches the request otherwise - the
-	 * fixed list above has no Ap,VM, and its copy of Ap,Timestamp is a
+	 * names: Ap,Timestamp and Ap,VM. Neither reaches a stock libtatsu request -
+	 * the fixed list above has no Ap,VM, and its copy of Ap,Timestamp is a
 	 * plist_dict_copy_string() out of the identity top level while this identity
-	 * keeps Ap,Timestamp as an integer inside Info. Both are dropped silently,
-	 * and the ticket that comes back describes a request nobody made: no `vugs`,
-	 * no `tstp`, and the guest's iBootStage1 rejects every image personalised
-	 * against it (measured; see docs/FINDINGS.md).
+	 * keeps Ap,Timestamp as an integer inside Info. Both are dropped silently.
+	 *
+	 * That silence is now the shape this file sends on purpose, because asking
+	 * for those two names is what stops a macOS 27.2.1 restore at checkpoint
+	 * 0x607 set_device_time: `Ap,Timestamp` makes the signing server return a
+	 * ticket carrying `tstp`, a descriptor bound to a time, and a guest holding a
+	 * `tstp` ticket asks the host for its clock (a HostSystemTime data request)
+	 * which no client here answers - so the guest waits on its bulk-IN endpoint
+	 * forever. Both 27.2.1 restores that reached `restore finished: 0` (7 and 10
+	 * December) sent neither name, and no run that carried them got past 0x607.
+	 * The pair was never what iBootStage1 wants of an uploaded iBEC either - that
+	 * wall was the ECID's 31st bit. So the walk below is kept and defaults to
+	 * asking for nothing. mBoot finding 71 measures this one and 70 that one;
+	 * finding 67.1-67.5 is how it was measured wrong in the first place.
+	 *
+	 * MBOOT_TSS_MANIFEST_PROPS names what to send anyway: "none" (the default),
+	 * "all", or a ':'-separated list of names. The experiment worth running with
+	 * it is `MBOOT_TSS_MANIFEST_PROPS=Ap,VM`, which is the request that would say
+	 * whether the `vugs` descriptor is load-bearing for a restore at all: no
+	 * restore that carried one has ever finished.
 	 *
 	 * A name lives at the identity top level (Ap,VM = "0x01") or inside Info
 	 * (Ap,Timestamp = 0), and the value goes out with its plist type intact -
 	 * the signing server answers a client-supplied timestamp with a refusal, so
-	 * the identity's own value is the only one worth sending. The names are
-	 * remembered in the parameters, because a request builder cannot forward a
-	 * key it has never heard of.
+	 * the identity's own value is the only one worth sending. The names that went
+	 * out are remembered in the parameters, because a request builder cannot
+	 * forward a key it has never heard of; a name left out is not remembered.
 	 */
 	if (node) {
 		plist_t names = plist_dict_get_item(node, "RequestManifestProperties");
 		if (names && plist_get_node_type(names) == PLIST_ARRAY && plist_array_get_size(names) > 0) {
-			plist_dict_set_item(parameters, "RequestManifestProperties", plist_copy(names));
 			uint32_t np = plist_array_get_size(names);
 			uint32_t ip = 0;
+			int sent = 0;
+			const char *want = getenv("MBOOT_TSS_MANIFEST_PROPS");
+			int send_all = want && !strcmp(want, "all");
+			if (getenv("MBOOT_TSS_OMIT")) {
+				/*
+				 * The old negative switch, whose separator was a comma and so
+				 * could not name these properties at all. Say so rather than
+				 * quietly ignore an exported variable: sending something other
+				 * than what the operator asked for, without saying so, is how
+				 * this file lost an afternoon.
+				 */
+				fprintf(stderr, "NOTE: MBOOT_TSS_OMIT does nothing here; MBOOT_TSS_MANIFEST_PROPS says what to send ('none', 'all', or ':'-separated names)\n");
+			}
 			for (ip = 0; ip < np; ip++) {
 				uint64_t nlen = 0;
 				const char *name = plist_get_string_ptr(plist_array_get_item(names, ip), &nlen);
 				if (!name) {
+					continue;
+				}
+				if (!send_all && !(want && *want && tss_manifest_prop_listed(want, name))) {
+					fprintf(stderr, "NOTE: leaving manifest property %s out of the signing request (MBOOT_TSS_MANIFEST_PROPS=%s)\n",
+						name, (want && *want) ? want : "unset: none by default");
 					continue;
 				}
 				plist_t value = plist_dict_get_item(build_identity, name);
@@ -359,6 +416,21 @@ int tss_parameters_add_from_manifest(plist_t parameters, plist_t build_identity,
 					continue;
 				}
 				plist_dict_set_item(parameters, name, plist_copy(value));
+				sent++;
+			}
+			if (sent > 0) {
+				/* Only the names that went out: the forwarder in
+				 * tss_request_add_ap_img4_tags reads this array, so it should read
+				 * what was sent rather than what the identity asked for. */
+				plist_t sent_names = plist_new_array();
+				for (ip = 0; ip < np; ip++) {
+					uint64_t nlen2 = 0;
+					const char *name = plist_get_string_ptr(plist_array_get_item(names, ip), &nlen2);
+					if (name && plist_dict_get_item(parameters, name)) {
+						plist_array_append_item(sent_names, plist_new_string(name));
+					}
+				}
+				plist_dict_set_item(parameters, "RequestManifestProperties", sent_names);
 			}
 		}
 	}
