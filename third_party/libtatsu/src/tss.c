@@ -318,6 +318,50 @@ int tss_parameters_add_from_manifest(plist_t parameters, plist_t build_identity,
 		plist_dict_copy_bool(parameters, node, "RequiresUIDMode", NULL);
 	}
 
+	/*
+	 * A build identity can name manifest properties that the request has to carry
+	 * and that no platform had before. Info/RequestManifestProperties is that
+	 * list, and macOS 27.2.1's vma2macosap identity uses it for exactly two
+	 * names: Ap,Timestamp and Ap,VM. Neither reaches the request otherwise - the
+	 * fixed list above has no Ap,VM, and its copy of Ap,Timestamp is a
+	 * plist_dict_copy_string() out of the identity top level while this identity
+	 * keeps Ap,Timestamp as an integer inside Info. Both are dropped silently,
+	 * and the ticket that comes back describes a request nobody made: no `vugs`,
+	 * no `tstp`, and the guest's iBootStage1 rejects every image personalised
+	 * against it (measured; see docs/FINDINGS.md).
+	 *
+	 * A name lives at the identity top level (Ap,VM = "0x01") or inside Info
+	 * (Ap,Timestamp = 0), and the value goes out with its plist type intact -
+	 * the signing server answers a client-supplied timestamp with a refusal, so
+	 * the identity's own value is the only one worth sending. The names are
+	 * remembered in the parameters, because a request builder cannot forward a
+	 * key it has never heard of.
+	 */
+	if (node) {
+		plist_t names = plist_dict_get_item(node, "RequestManifestProperties");
+		if (names && plist_get_node_type(names) == PLIST_ARRAY && plist_array_get_size(names) > 0) {
+			plist_dict_set_item(parameters, "RequestManifestProperties", plist_copy(names));
+			uint32_t np = plist_array_get_size(names);
+			uint32_t ip = 0;
+			for (ip = 0; ip < np; ip++) {
+				uint64_t nlen = 0;
+				const char *name = plist_get_string_ptr(plist_array_get_item(names, ip), &nlen);
+				if (!name) {
+					continue;
+				}
+				plist_t value = plist_dict_get_item(build_identity, name);
+				if (!value) {
+					value = plist_dict_get_item(node, name);
+				}
+				if (!value) {
+					debug("NOTE: identity asks for manifest property %s but the identity does not carry it\n", name);
+					continue;
+				}
+				plist_dict_set_item(parameters, name, plist_copy(value));
+			}
+		}
+	}
+
 	if (include_manifest) {
 		/* add build identity manifest dictionary */
 		node = plist_dict_get_item(build_identity, "Manifest");
@@ -346,6 +390,21 @@ int tss_request_add_ap_img4_tags(plist_t request, plist_t parameters)
 	plist_dict_copy_string(request, parameters, "Ap,Target", NULL);
 	plist_dict_copy_string(request, parameters, "Ap,TargetType", NULL);
 	plist_dict_copy_string(request, parameters, "Ap,Timestamp", NULL);
+
+	/* Everything the build identity declared, whether or not this file knew it. */
+	plist_t declared = plist_dict_get_item(parameters, "RequestManifestProperties");
+	if (declared && plist_get_node_type(declared) == PLIST_ARRAY) {
+		uint32_t nd = plist_array_get_size(declared);
+		uint32_t id = 0;
+		for (id = 0; id < nd; id++) {
+			uint64_t nlen = 0;
+			const char *name = plist_get_string_ptr(plist_array_get_item(declared, id), &nlen);
+			if (!name) {
+				continue;
+			}
+			plist_dict_copy_item(request, parameters, name, NULL);
+		}
+	}
 
 	if (plist_dict_copy_data(request, parameters, "ApNonce", NULL) < 0) {
 		error("ERROR: Unable to find required ApNonce in parameters\n");
